@@ -1,0 +1,73 @@
+{
+  "setting_id": "C1",
+  "layer": "Program Compiler",
+  "system": "TVM",
+  "program": "ResNet-18",
+  "input_domain": "TinyImageNet ([0, 1]^{3x64x64})",
+  "opt_config": "opt_level=3 (Relax CUDA, FuseOps+FuseTIR+FoldConstant)",
+  "dtype": "FP32",
+  "comparison_criterion": "Top-1 predicted label agreement",
+  "tolerance": null,
+  "ordinary_source": "zh-plus/tiny-imagenet valid split",
+  "ordinary_num_inputs": 500,
+  "ordinary_consistent_count": 500,
+  "ordinary_consistency_rate": 1.0,
+  "ordinary_max_abs_error": 0.000110626220703125,
+  "ordinary_mean_max_abs_error": 3.7116818130016324e-05,
+  "targeted_budget": 2000,
+  "targeted_evals_used": 281,
+  "targeted_random_fuzz_evals": 256,
+  "targeted_random_fuzz_consistent_count": 256,
+  "targeted_random_fuzz_max_abs_error": 2.6702880859375e-05,
+  "targeted_discrepancy_found": true,
+  "targeted_phase_found": "boundary_bisection",
+  "targeted_evals_to_first_discrepancy": 281,
+  "targeted_max_abs_error": 5.14984130859375e-05,
+  "silent_drift": true,
+  "witness_path": "results/rq1_1/witnesses/C1_witness.pt",
+  "witness_verification": {
+    "in_domain": true,
+    "deterministic_ref": true,
+    "deterministic_opt": true,
+    "deterministic": true,
+    "discrepancy_reproduced": true,
+    "max_abs_error": 3.147125244140625e-05,
+    "ref_top1": 66,
+    "opt_top1": 39,
+    "ref_top2_margin": 5.7220458984375e-06,
+    "opt_top2_margin": 1.33514404296875e-05,
+    "ref_info": {
+      "top1_class": 66,
+      "top2_class": 39,
+      "top1_logit": 22.161405563354492,
+      "top2_logit": 22.161399841308594,
+      "top2_margin": 5.7220458984375e-06
+    },
+    "opt_info": {
+      "top1_class": 39,
+      "top2_class": 66,
+      "top1_logit": 22.161413192749023,
+      "top2_logit": 22.161399841308594,
+      "top2_margin": 1.33514404296875e-05
+    }
+  },
+  "compile_seconds": 294.88,
+  "eval_seconds": 8.94,
+  "hardware": {
+    "hostname": "rtos",
+    "os": "Linux-5.15.0-151-generic-x86_64-with-glibc2.35",
+    "cpu": "x86_64",
+    "python": "3.11.18",
+    "torch": "2.6.0+cu124",
+    "cuda_version": "12.4",
+    "gpu": "NVIDIA RTX 6000 Ada Generation",
+    "gpu_capability": "8.9"
+  },
+  "status": "completed",
+  "error": null,
+  "notes": "Strict FP32 (TF32 disabled); TVM Relax artifact cached at tvm_C1_resnet18_64_opt3_e5bcda463952.so.",
+  "extra": {
+    "ref_ordinary_accuracy": 0.0,
+    "min_margin_seen": 5.7220458984375e-06
+  }
+}

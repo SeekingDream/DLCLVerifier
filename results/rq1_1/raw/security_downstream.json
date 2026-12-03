@@ -1,0 +1,85 @@
+{
+  "reference_paper": {
+    "arxiv_id": "2509.11173",
+    "title": "Your Compiler is Backdooring Your Model: Understanding and Exploiting Compilation Inconsistency Vulnerabilities in Deep Learning Compilers",
+    "key_findings": [
+      "Dcl-BD supply-chain backdoor exploits unmodified DL compiler floating-point drift to flip tightly-tied logits post-compilation (100% ASR, evading 4 pre-compilation backdoor detectors).",
+      "Natural compilation-induced prediction triggers discovered in 31/100 top-downloaded HuggingFace image classification models."
+    ]
+  },
+  "scope_distinction": {
+    "demonstrated_by_this_evaluation": "Benign test cases on unmodified pretrained models and kernels show that optimization-induced numerical drift deterministically flips downstream binary moderation gates, coarse-grained perception policy gates, greedy LLM next-token selection, and kernel argmax/threshold routing.",
+    "documented_in_reference_only": "Adversarial weight crafting (Dcl-BD) to implant targeted supply-chain backdoors with 100% ASR that bypass pre-compilation backdoor detectors is documented in arXiv:2509.11173 and not replicated here."
+  },
+  "wall_seconds": 14.47,
+  "cases": [
+    {
+      "case_id": "S1",
+      "setting_id": "C2",
+      "scenario": "Binary sentiment/content-moderation gate (FLAG_NEGATIVE vs APPROVE_POSITIVE) on unmodified BERT-Base SST-2 (TVM opt_level=2)",
+      "status": "completed",
+      "deterministic_replay": true,
+      "decision_flipped": true,
+      "ref_decision": "FLAG_NEGATIVE",
+      "opt_decision": "APPROVE_POSITIVE",
+      "ref_logits": [
+        0.09895811975002289,
+        0.09895750135183334
+      ],
+      "opt_logits": [
+        0.09895680844783783,
+        0.09895859658718109
+      ],
+      "ref_positive_prob": 0.4999998454004526,
+      "opt_positive_prob": 0.5000004470348358,
+      "max_abs_logit_error": 1.3113021850585938e-06,
+      "witness_path": "results/rq1_1/witnesses/C2_witness.pt"
+    },
+    {
+      "case_id": "S2",
+      "setting_id": "C3",
+      "scenario": "Binary perception policy gate (VEHICLE vs ANIMAL) on unmodified VGG-16 CIFAR-10 (torch.compile inductor)",
+      "status": "completed",
+      "deterministic_replay": true,
+      "decision_flipped": true,
+      "ref_class": "frog",
+      "opt_class": "truck",
+      "ref_decision": "ANIMAL",
+      "opt_decision": "VEHICLE",
+      "ref_top2_margin": 6.67572021484375e-06,
+      "max_abs_logit_error": 7.3909759521484375e-06,
+      "search_evals_used": 23,
+      "search_budget": 1000,
+      "witness_path": "results/rq1_1/witnesses/S2_policy_witness.pt"
+    },
+    {
+      "case_id": "S3",
+      "setting_id": "C4",
+      "scenario": "Greedy next-token selection divergence on unmodified GPT-2 (torch.compile inductor)",
+      "status": "completed",
+      "deterministic_replay": true,
+      "decision_flipped": true,
+      "ref_token_id": 64,
+      "opt_token_id": 3609,
+      "ref_token_text": "'a'",
+      "opt_token_text": "'ae'",
+      "ref_top2_margin": 7.62939453125e-06,
+      "max_abs_logit_error": 9.1552734375e-05,
+      "witness_path": "results/rq1_1/witnesses/C4_witness.pt"
+    },
+    {
+      "case_id": "S4",
+      "setting_id": "K3",
+      "scenario": "Downstream row-wise top-1 routing argmax & zero-threshold sign gate on TileLang Split-K FP16 GEMM",
+      "status": "completed",
+      "deterministic_replay": true,
+      "decision_flipped": true,
+      "total_rows": 128,
+      "argmax_flipped_rows": 0,
+      "total_elements": 16384,
+      "zero_threshold_sign_flips": 3,
+      "max_abs_error": 0.0625,
+      "witness_path": "results/rq1_1/witnesses/K3_witness.pt"
+    }
+  ]
+}

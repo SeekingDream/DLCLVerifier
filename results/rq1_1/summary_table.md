@@ -1,0 +1,12 @@
+| ID | Layer | System | Program | Dtype | Criterion | Ordinary Consistency | Ord. Max Err | Targeted Search (Used/Budget) | Targeted Outcome | Targeted Max Err | Silent Drift? | Saved Witness |
+|---|---|---|---|---|---|---:|---:|---:|---|---:|---|---|
+| **C1** | Program Compiler | TVM | ResNet-18 | FP32 | Top-1 predicted label agreement | 500/500 (100.00%) | 1.106e-04 | 281/2000 | Discrepancy (boundary_bisection) | 5.150e-05 | **YES** | `results/rq1_1/witnesses/C1_witness.pt` |
+| **C2** | Program Compiler | TVM | BERT-Base | FP32 | Top-1 predicted label agreement | 500/500 (100.00%) | 3.457e-06 | 288/2000 | Discrepancy (boundary_bisection) | 6.527e-06 | **YES** | `results/rq1_1/witnesses/C2_witness.pt` |
+| **C3** | Program Compiler | torch.compile | VGG-16 | FP32 | Top-1 predicted label agreement | 500/500 (100.00%) | 7.868e-06 | 282/2000 | Discrepancy (boundary_bisection) | 7.629e-06 | **YES** | `results/rq1_1/witnesses/C3_witness.pt` |
+| **C4** | Program Compiler | torch.compile | GPT-2 | FP32 | Top-1 predicted label agreement | 500/500 (100.00%) | 1.297e-03 | 281/2000 | Discrepancy (boundary_bisection) | 3.738e-04 | **YES** | `results/rq1_1/witnesses/C4_witness.pt` |
+| **K1** | Kernel Language | Triton | FlashAttention | FP16 | L-inf <= 0.001 | 500/500 (100.00%) | 6.104e-05 | 487/2000 | Discrepancy (hill_climb) | 1.556e-03 | **YES** | `results/rq1_1/witnesses/K1_witness.pt` |
+| **K2** | Kernel Language | Triton | Fused LayerNorm | FP32 | L-inf <= 1e-05 | 500/500 (100.00%) | 1.192e-06 | 480/2000 | Discrepancy (hill_climb) | 3.803e-05 | **YES** | `results/rq1_1/witnesses/K2_witness.pt` |
+| **K3** | Kernel Language | TileLang | GEMM | FP16 | L-inf <= 0.001 | 500/500 (100.00%) | 6.104e-05 | 464/2000 | Discrepancy (random_fuzz) | 6.250e-02 | **YES** | `results/rq1_1/witnesses/K3_witness.pt` |
+| **K4** | Kernel Language | TileLang | FlashAttention | BF16 | L-inf <= 0.01 | 500/500 (100.00%) | 3.906e-03 | 485/2000 | Discrepancy (hill_climb) | 1.562e-02 | **YES** | `results/rq1_1/witnesses/K4_witness.pt` |
+| **A1** | Agentic Optimizer | KernelAgent-Search | Fused MatMul + ReLU | FP32 | L-inf <= 1e-05 | 500/500 (100.00%) | 6.310e-08 | 464/2000 | Discrepancy (hill_climb) | 2.197e-03 | **YES** | `results/rq1_1/witnesses/A1_witness.pt` |
+| **A2** | Agentic Optimizer | KernelAgent-Search | Conv2D + Bias | FP32 | L-inf <= 1e-05 | 500/500 (100.00%) | 6.407e-07 | 1020/2000 | Discrepancy (hill_climb) | 1.144e-05 | **YES** | `results/rq1_1/witnesses/A2_witness.pt` |

@@ -1,0 +1,73 @@
+{
+  "setting_id": "C3",
+  "layer": "Program Compiler",
+  "system": "torch.compile",
+  "program": "VGG-16",
+  "input_domain": "CIFAR-10 ([0, 1]^{3x32x32})",
+  "opt_config": "backend=\"inductor\" (default mode)",
+  "dtype": "FP32",
+  "comparison_criterion": "Top-1 predicted label agreement",
+  "tolerance": null,
+  "ordinary_source": "CIFAR-10 test split",
+  "ordinary_num_inputs": 500,
+  "ordinary_consistent_count": 500,
+  "ordinary_consistency_rate": 1.0,
+  "ordinary_max_abs_error": 7.867813110351562e-06,
+  "ordinary_mean_max_abs_error": 1.4828667044639586e-06,
+  "targeted_budget": 2000,
+  "targeted_evals_used": 282,
+  "targeted_random_fuzz_evals": 256,
+  "targeted_random_fuzz_consistent_count": 256,
+  "targeted_random_fuzz_max_abs_error": 4.291534423828125e-06,
+  "targeted_discrepancy_found": true,
+  "targeted_phase_found": "boundary_bisection",
+  "targeted_evals_to_first_discrepancy": 282,
+  "targeted_max_abs_error": 7.62939453125e-06,
+  "silent_drift": true,
+  "witness_path": "results/rq1_1/witnesses/C3_witness.pt",
+  "witness_verification": {
+    "in_domain": true,
+    "deterministic_ref": true,
+    "deterministic_opt": true,
+    "deterministic": true,
+    "discrepancy_reproduced": true,
+    "max_abs_error": 5.245208740234375e-06,
+    "ref_top1": 9,
+    "opt_top1": 0,
+    "ref_top2_margin": 1.9073486328125e-06,
+    "opt_top2_margin": 5.7220458984375e-06,
+    "ref_info": {
+      "top1_class": 9,
+      "top2_class": 0,
+      "top1_logit": 4.134899139404297,
+      "top2_logit": 4.134897232055664,
+      "top2_margin": 1.9073486328125e-06
+    },
+    "opt_info": {
+      "top1_class": 0,
+      "top2_class": 9,
+      "top1_logit": 4.134899616241455,
+      "top2_logit": 4.134893894195557,
+      "top2_margin": 5.7220458984375e-06
+    }
+  },
+  "compile_seconds": 9.28,
+  "eval_seconds": 3.46,
+  "hardware": {
+    "hostname": "rtos",
+    "os": "Linux-5.15.0-151-generic-x86_64-with-glibc2.35",
+    "cpu": "x86_64",
+    "python": "3.11.18",
+    "torch": "2.6.0+cu124",
+    "cuda_version": "12.4",
+    "gpu": "NVIDIA RTX 6000 Ada Generation",
+    "gpu_capability": "8.9"
+  },
+  "status": "completed",
+  "error": null,
+  "notes": "Strict FP32 (TF32 disabled); weights=/home/zli/.cache/torch/hub/checkpoints/vgg16_bn_cifar10.pth.",
+  "extra": {
+    "ref_ordinary_accuracy": 0.948,
+    "min_margin_seen": 1.430511474609375e-06
+  }
+}
