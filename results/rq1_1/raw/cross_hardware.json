@@ -1,0 +1,743 @@
+{
+  "devices": {
+    "ada": {
+      "name": "NVIDIA RTX 6000 Ada Generation",
+      "sm": "8.9",
+      "sm_count": 142,
+      "total_mem_mib": 48508,
+      "torch": "2.6.0+cu124",
+      "cuda": "12.4",
+      "cudnn": 90100
+    },
+    "agx_orin": {
+      "name": "Orin",
+      "sm": "8.7",
+      "sm_count": 16,
+      "total_mem_mib": 30697,
+      "torch": "2.5.0",
+      "cuda": "12.6",
+      "cudnn": 90300
+    },
+    "orin_nano_super": {
+      "name": "Orin",
+      "sm": "8.7",
+      "sm_count": 8,
+      "total_mem_mib": 7619,
+      "torch": "2.5.0",
+      "cuda": "12.6",
+      "cudnn": 90300
+    }
+  },
+  "comparisons": [
+    {
+      "workload_id": "D1",
+      "program": "ResNet-18",
+      "domain": "TinyImageNet ([0,1]^{3x64x64})",
+      "dtype": "FP32",
+      "pair": "ada_vs_agx_orin",
+      "pair_label": "RTX 6000 Ada -> Jetson AGX Orin",
+      "status": "completed",
+      "ref_deterministic": true,
+      "tgt_deterministic": true,
+      "ordinary": {
+        "n": 500,
+        "consistent_count": 500,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 7.62939453125e-06,
+        "mean_max_abs_error": 3.886222839355469e-06,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "fuzz": {
+        "n": 256,
+        "consistent_count": 256,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 2.86102294921875e-06,
+        "mean_max_abs_error": 1.3542594388127327e-06,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "boundary": {
+        "n": 192,
+        "consistent_count": 187,
+        "consistency_rate": 0.9739583333333334,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 5.7220458984375e-06,
+        "mean_max_abs_error": 3.3834949135780334e-06,
+        "num_flips": 5,
+        "first_flip": {
+          "index": 26,
+          "ref_top1": 593,
+          "tgt_top1": 593,
+          "ref_margin": 0.0,
+          "tgt_margin": 1.9073486328125e-06,
+          "max_abs_error": 1.9073486328125e-06
+        }
+      },
+      "silent_drift": true,
+      "witness_path": "results/rq1_1/witnesses/D1_ada_vs_agx_orin_witness.pt"
+    },
+    {
+      "workload_id": "D1",
+      "program": "ResNet-18",
+      "domain": "TinyImageNet ([0,1]^{3x64x64})",
+      "dtype": "FP32",
+      "pair": "ada_vs_orin_nano_super",
+      "pair_label": "RTX 6000 Ada -> Jetson Orin Nano Super",
+      "status": "completed",
+      "ref_deterministic": true,
+      "tgt_deterministic": true,
+      "ordinary": {
+        "n": 500,
+        "consistent_count": 500,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 1.52587890625e-05,
+        "mean_max_abs_error": 4.077121615409851e-06,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "fuzz": {
+        "n": 256,
+        "consistent_count": 256,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 3.814697265625e-06,
+        "mean_max_abs_error": 1.5990044630598277e-06,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "boundary": {
+        "n": 192,
+        "consistent_count": 184,
+        "consistency_rate": 0.9583333333333334,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 7.62939453125e-06,
+        "mean_max_abs_error": 3.5296592007701597e-06,
+        "num_flips": 8,
+        "first_flip": {
+          "index": 24,
+          "ref_top1": 593,
+          "tgt_top1": 593,
+          "ref_margin": 1.9073486328125e-06,
+          "tgt_margin": 0.0,
+          "max_abs_error": 3.814697265625e-06
+        }
+      },
+      "silent_drift": true,
+      "witness_path": "results/rq1_1/witnesses/D1_ada_vs_orin_nano_super_witness.pt"
+    },
+    {
+      "workload_id": "D1",
+      "program": "ResNet-18",
+      "domain": "TinyImageNet ([0,1]^{3x64x64})",
+      "dtype": "FP32",
+      "pair": "agx_orin_vs_orin_nano_super",
+      "pair_label": "Jetson AGX Orin -> Jetson Orin Nano Super",
+      "status": "completed",
+      "ref_deterministic": true,
+      "tgt_deterministic": true,
+      "ordinary": {
+        "n": 500,
+        "consistent_count": 500,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 1.52587890625e-05,
+        "mean_max_abs_error": 4.543423652648926e-06,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "fuzz": {
+        "n": 256,
+        "consistent_count": 256,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 3.814697265625e-06,
+        "mean_max_abs_error": 1.6847625374794006e-06,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "boundary": {
+        "n": 192,
+        "consistent_count": 185,
+        "consistency_rate": 0.9635416666666666,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 7.62939453125e-06,
+        "mean_max_abs_error": 4.072363177935283e-06,
+        "num_flips": 7,
+        "first_flip": {
+          "index": 24,
+          "ref_top1": 593,
+          "tgt_top1": 593,
+          "ref_margin": 3.814697265625e-06,
+          "tgt_margin": 0.0,
+          "max_abs_error": 3.814697265625e-06
+        }
+      },
+      "silent_drift": true,
+      "witness_path": "results/rq1_1/witnesses/D1_agx_orin_vs_orin_nano_super_witness.pt"
+    },
+    {
+      "workload_id": "D2",
+      "program": "VGG-16-BN",
+      "domain": "CIFAR-10 ([0,1]^{3x32x32})",
+      "dtype": "FP32",
+      "pair": "ada_vs_agx_orin",
+      "pair_label": "RTX 6000 Ada -> Jetson AGX Orin",
+      "status": "completed",
+      "ref_deterministic": true,
+      "tgt_deterministic": true,
+      "ordinary": {
+        "n": 500,
+        "consistent_count": 500,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 7.62939453125e-06,
+        "mean_max_abs_error": 1.2104436755180358e-06,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "fuzz": {
+        "n": 256,
+        "consistent_count": 256,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 3.814697265625e-06,
+        "mean_max_abs_error": 1.2210512068122625e-06,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "boundary": {
+        "n": 192,
+        "consistent_count": 153,
+        "consistency_rate": 0.796875,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 8.106231689453125e-06,
+        "mean_max_abs_error": 2.6181029776732125e-06,
+        "num_flips": 39,
+        "first_flip": {
+          "index": 1,
+          "ref_top1": 5,
+          "tgt_top1": 5,
+          "ref_margin": 0.0,
+          "tgt_margin": 1.430511474609375e-06,
+          "max_abs_error": 2.384185791015625e-06
+        }
+      },
+      "silent_drift": true,
+      "witness_path": "results/rq1_1/witnesses/D2_ada_vs_agx_orin_witness.pt"
+    },
+    {
+      "workload_id": "D2",
+      "program": "VGG-16-BN",
+      "domain": "CIFAR-10 ([0,1]^{3x32x32})",
+      "dtype": "FP32",
+      "pair": "ada_vs_orin_nano_super",
+      "pair_label": "RTX 6000 Ada -> Jetson Orin Nano Super",
+      "status": "completed",
+      "ref_deterministic": true,
+      "tgt_deterministic": true,
+      "ordinary": {
+        "n": 500,
+        "consistent_count": 500,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 7.62939453125e-06,
+        "mean_max_abs_error": 1.3089179992675782e-06,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "fuzz": {
+        "n": 256,
+        "consistent_count": 256,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 3.337860107421875e-06,
+        "mean_max_abs_error": 1.2086820788681507e-06,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "boundary": {
+        "n": 192,
+        "consistent_count": 150,
+        "consistency_rate": 0.78125,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 8.106231689453125e-06,
+        "mean_max_abs_error": 2.630986273288727e-06,
+        "num_flips": 42,
+        "first_flip": {
+          "index": 1,
+          "ref_top1": 5,
+          "tgt_top1": 5,
+          "ref_margin": 0.0,
+          "tgt_margin": 2.384185791015625e-06,
+          "max_abs_error": 2.86102294921875e-06
+        }
+      },
+      "silent_drift": true,
+      "witness_path": "results/rq1_1/witnesses/D2_ada_vs_orin_nano_super_witness.pt"
+    },
+    {
+      "workload_id": "D2",
+      "program": "VGG-16-BN",
+      "domain": "CIFAR-10 ([0,1]^{3x32x32})",
+      "dtype": "FP32",
+      "pair": "agx_orin_vs_orin_nano_super",
+      "pair_label": "Jetson AGX Orin -> Jetson Orin Nano Super",
+      "status": "completed",
+      "ref_deterministic": true,
+      "tgt_deterministic": true,
+      "ordinary": {
+        "n": 500,
+        "consistent_count": 500,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 1.9073486328125e-06,
+        "mean_max_abs_error": 6.885603070259094e-07,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "fuzz": {
+        "n": 256,
+        "consistent_count": 256,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 1.9073486328125e-06,
+        "mean_max_abs_error": 6.542977644130588e-07,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "boundary": {
+        "n": 192,
+        "consistent_count": 187,
+        "consistency_rate": 0.9739583333333334,
+        "bitwise_equal_inputs": 1,
+        "max_abs_error": 1.430511474609375e-06,
+        "mean_max_abs_error": 5.569308996200562e-07,
+        "num_flips": 5,
+        "first_flip": {
+          "index": 6,
+          "ref_top1": 5,
+          "tgt_top1": 5,
+          "ref_margin": 4.76837158203125e-07,
+          "tgt_margin": 0.0,
+          "max_abs_error": 7.152557373046875e-07
+        }
+      },
+      "silent_drift": true,
+      "witness_path": "results/rq1_1/witnesses/D2_agx_orin_vs_orin_nano_super_witness.pt"
+    },
+    {
+      "workload_id": "D3",
+      "program": "BERT-Base",
+      "domain": "SST-2 ([-1,1]^{128x768})",
+      "dtype": "FP32",
+      "pair": "ada_vs_agx_orin",
+      "pair_label": "RTX 6000 Ada -> Jetson AGX Orin",
+      "status": "completed",
+      "ref_deterministic": true,
+      "tgt_deterministic": true,
+      "ordinary": {
+        "n": 500,
+        "consistent_count": 500,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 12,
+        "max_abs_error": 1.341104507446289e-06,
+        "mean_max_abs_error": 3.403127193450928e-07,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "fuzz": {
+        "n": 256,
+        "consistent_count": 256,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 1,
+        "max_abs_error": 2.682209014892578e-06,
+        "mean_max_abs_error": 6.787740858271718e-07,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "boundary": {
+        "n": 192,
+        "consistent_count": 141,
+        "consistency_rate": 0.734375,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 1.6361474990844727e-05,
+        "mean_max_abs_error": 2.4629941132540503e-06,
+        "num_flips": 51,
+        "first_flip": {
+          "index": 0,
+          "ref_top1": 1,
+          "tgt_top1": 0,
+          "ref_margin": 1.1473894119262695e-06,
+          "tgt_margin": 4.187226295471191e-06,
+          "max_abs_error": 2.8014183044433594e-06
+        }
+      },
+      "silent_drift": true,
+      "witness_path": "results/rq1_1/witnesses/D3_ada_vs_agx_orin_witness.pt"
+    },
+    {
+      "workload_id": "D3",
+      "program": "BERT-Base",
+      "domain": "SST-2 ([-1,1]^{128x768})",
+      "dtype": "FP32",
+      "pair": "ada_vs_orin_nano_super",
+      "pair_label": "RTX 6000 Ada -> Jetson Orin Nano Super",
+      "status": "planned",
+      "reason": "missing device output (orin_nano_super)"
+    },
+    {
+      "workload_id": "D3",
+      "program": "BERT-Base",
+      "domain": "SST-2 ([-1,1]^{128x768})",
+      "dtype": "FP32",
+      "pair": "agx_orin_vs_orin_nano_super",
+      "pair_label": "Jetson AGX Orin -> Jetson Orin Nano Super",
+      "status": "planned",
+      "reason": "missing device output (orin_nano_super)"
+    },
+    {
+      "workload_id": "D4",
+      "program": "GPT-2",
+      "domain": "WikiText-2 ([-1,1]^{128x768})",
+      "dtype": "FP32",
+      "pair": "ada_vs_agx_orin",
+      "pair_label": "RTX 6000 Ada -> Jetson AGX Orin",
+      "status": "completed",
+      "ref_deterministic": true,
+      "tgt_deterministic": true,
+      "ordinary": {
+        "n": 500,
+        "consistent_count": 500,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 0.0011749267578125,
+        "mean_max_abs_error": 9.394741058349609e-05,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "fuzz": {
+        "n": 256,
+        "consistent_count": 256,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 0.000362396240234375,
+        "mean_max_abs_error": 0.00010280311107635498,
+        "num_flips": 0,
+        "first_flip": null
+      },
+      "boundary": {
+        "n": 128,
+        "consistent_count": 85,
+        "consistency_rate": 0.6640625,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 0.000244140625,
+        "mean_max_abs_error": 0.00011748075485229492,
+        "num_flips": 43,
+        "first_flip": {
+          "index": 1,
+          "ref_top1": 31888,
+          "tgt_top1": 31888,
+          "ref_margin": 0.0,
+          "tgt_margin": 7.62939453125e-06,
+          "max_abs_error": 7.62939453125e-05
+        }
+      },
+      "silent_drift": true,
+      "witness_path": "results/rq1_1/witnesses/D4_ada_vs_agx_orin_witness.pt"
+    },
+    {
+      "workload_id": "D4",
+      "program": "GPT-2",
+      "domain": "WikiText-2 ([-1,1]^{128x768})",
+      "dtype": "FP32",
+      "pair": "ada_vs_orin_nano_super",
+      "pair_label": "RTX 6000 Ada -> Jetson Orin Nano Super",
+      "status": "planned",
+      "reason": "missing device output (orin_nano_super)"
+    },
+    {
+      "workload_id": "D4",
+      "program": "GPT-2",
+      "domain": "WikiText-2 ([-1,1]^{128x768})",
+      "dtype": "FP32",
+      "pair": "agx_orin_vs_orin_nano_super",
+      "pair_label": "Jetson AGX Orin -> Jetson Orin Nano Super",
+      "status": "planned",
+      "reason": "missing device output (orin_nano_super)"
+    },
+    {
+      "workload_id": "D5",
+      "program": "GEMM (eager)",
+      "domain": "[-1,1]^{128x2048} x [-1,1]^{2048x128}",
+      "dtype": "FP16",
+      "pair": "ada_vs_agx_orin",
+      "pair_label": "RTX 6000 Ada -> Jetson AGX Orin",
+      "status": "completed",
+      "ref_deterministic": true,
+      "tgt_deterministic": true,
+      "ordinary": {
+        "n": 100,
+        "tolerance": 0.001,
+        "consistent_count": 100,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 6.103515625e-05,
+        "mean_max_abs_error": 6.103515625e-05,
+        "num_violations": 0,
+        "worst_index": 0
+      },
+      "fuzz": {
+        "n": 100,
+        "tolerance": 0.001,
+        "consistent_count": 0,
+        "consistency_rate": 0.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 0.0625,
+        "mean_max_abs_error": 0.0328125,
+        "num_violations": 100,
+        "worst_index": 36
+      },
+      "stress": {
+        "n": 16,
+        "tolerance": 0.001,
+        "consistent_count": 15,
+        "consistency_rate": 0.9375,
+        "bitwise_equal_inputs": 15,
+        "max_abs_error": 0.0625,
+        "mean_max_abs_error": 0.00390625,
+        "num_violations": 1,
+        "worst_index": 2
+      },
+      "silent_drift": true
+    },
+    {
+      "workload_id": "D5",
+      "program": "GEMM (eager)",
+      "domain": "[-1,1]^{128x2048} x [-1,1]^{2048x128}",
+      "dtype": "FP16",
+      "pair": "ada_vs_orin_nano_super",
+      "pair_label": "RTX 6000 Ada -> Jetson Orin Nano Super",
+      "status": "completed",
+      "ref_deterministic": true,
+      "tgt_deterministic": true,
+      "ordinary": {
+        "n": 100,
+        "tolerance": 0.001,
+        "consistent_count": 100,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 6.103515625e-05,
+        "mean_max_abs_error": 6.103515625e-05,
+        "num_violations": 0,
+        "worst_index": 0
+      },
+      "fuzz": {
+        "n": 100,
+        "tolerance": 0.001,
+        "consistent_count": 0,
+        "consistency_rate": 0.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 0.0625,
+        "mean_max_abs_error": 0.033125,
+        "num_violations": 100,
+        "worst_index": 11
+      },
+      "stress": {
+        "n": 16,
+        "tolerance": 0.001,
+        "consistent_count": 15,
+        "consistency_rate": 0.9375,
+        "bitwise_equal_inputs": 14,
+        "max_abs_error": 0.0234375,
+        "mean_max_abs_error": 0.00152587890625,
+        "num_violations": 1,
+        "worst_index": 2
+      },
+      "silent_drift": true
+    },
+    {
+      "workload_id": "D5",
+      "program": "GEMM (eager)",
+      "domain": "[-1,1]^{128x2048} x [-1,1]^{2048x128}",
+      "dtype": "FP16",
+      "pair": "agx_orin_vs_orin_nano_super",
+      "pair_label": "Jetson AGX Orin -> Jetson Orin Nano Super",
+      "status": "completed",
+      "ref_deterministic": true,
+      "tgt_deterministic": true,
+      "ordinary": {
+        "n": 100,
+        "tolerance": 0.001,
+        "consistent_count": 100,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 6.103515625e-05,
+        "mean_max_abs_error": 6.103515625e-05,
+        "num_violations": 0,
+        "worst_index": 0
+      },
+      "fuzz": {
+        "n": 100,
+        "tolerance": 0.001,
+        "consistent_count": 0,
+        "consistency_rate": 0.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 0.0625,
+        "mean_max_abs_error": 0.0334375,
+        "num_violations": 100,
+        "worst_index": 11
+      },
+      "stress": {
+        "n": 16,
+        "tolerance": 0.001,
+        "consistent_count": 15,
+        "consistency_rate": 0.9375,
+        "bitwise_equal_inputs": 14,
+        "max_abs_error": 0.0390625,
+        "mean_max_abs_error": 0.00250244140625,
+        "num_violations": 1,
+        "worst_index": 2
+      },
+      "silent_drift": true
+    },
+    {
+      "workload_id": "D6",
+      "program": "Conv2D+Bias (eager)",
+      "domain": "[-1,1]^{1x128x32x32}",
+      "dtype": "FP32",
+      "pair": "ada_vs_agx_orin",
+      "pair_label": "RTX 6000 Ada -> Jetson AGX Orin",
+      "status": "completed",
+      "ref_deterministic": true,
+      "tgt_deterministic": true,
+      "ordinary": {
+        "n": 100,
+        "tolerance": 1e-05,
+        "consistent_count": 100,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 4.470348358154297e-07,
+        "mean_max_abs_error": 3.458559513092041e-07,
+        "num_violations": 0,
+        "worst_index": 6
+      },
+      "fuzz": {
+        "n": 100,
+        "tolerance": 1e-05,
+        "consistent_count": 100,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 1.0281801223754883e-06,
+        "mean_max_abs_error": 7.856637239456177e-07,
+        "num_violations": 0,
+        "worst_index": 46
+      },
+      "stress": {
+        "n": 48,
+        "tolerance": 1e-05,
+        "consistent_count": 48,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 5.7220458984375e-06,
+        "mean_max_abs_error": 2.2913639744122824e-06,
+        "num_violations": 0,
+        "worst_index": 0
+      },
+      "silent_drift": false
+    },
+    {
+      "workload_id": "D6",
+      "program": "Conv2D+Bias (eager)",
+      "domain": "[-1,1]^{1x128x32x32}",
+      "dtype": "FP32",
+      "pair": "ada_vs_orin_nano_super",
+      "pair_label": "RTX 6000 Ada -> Jetson Orin Nano Super",
+      "status": "completed",
+      "ref_deterministic": true,
+      "tgt_deterministic": true,
+      "ordinary": {
+        "n": 100,
+        "tolerance": 1e-05,
+        "consistent_count": 100,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 4.172325134277344e-07,
+        "mean_max_abs_error": 3.376603126525879e-07,
+        "num_violations": 0,
+        "worst_index": 48
+      },
+      "fuzz": {
+        "n": 100,
+        "tolerance": 1e-05,
+        "consistent_count": 100,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 9.98377799987793e-07,
+        "mean_max_abs_error": 7.679685950279236e-07,
+        "num_violations": 0,
+        "worst_index": 79
+      },
+      "stress": {
+        "n": 48,
+        "tolerance": 1e-05,
+        "consistent_count": 48,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 5.7220458984375e-06,
+        "mean_max_abs_error": 2.3194588720798492e-06,
+        "num_violations": 0,
+        "worst_index": 12
+      },
+      "silent_drift": false
+    },
+    {
+      "workload_id": "D6",
+      "program": "Conv2D+Bias (eager)",
+      "domain": "[-1,1]^{1x128x32x32}",
+      "dtype": "FP32",
+      "pair": "agx_orin_vs_orin_nano_super",
+      "pair_label": "Jetson AGX Orin -> Jetson Orin Nano Super",
+      "status": "completed",
+      "ref_deterministic": true,
+      "tgt_deterministic": true,
+      "ordinary": {
+        "n": 100,
+        "tolerance": 1e-05,
+        "consistent_count": 100,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 2.086162567138672e-07,
+        "mean_max_abs_error": 1.8201768398284912e-07,
+        "num_violations": 0,
+        "worst_index": 6
+      },
+      "fuzz": {
+        "n": 100,
+        "tolerance": 1e-05,
+        "consistent_count": 100,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 4.917383193969727e-07,
+        "mean_max_abs_error": 4.208087921142578e-07,
+        "num_violations": 0,
+        "worst_index": 24
+      },
+      "stress": {
+        "n": 48,
+        "tolerance": 1e-05,
+        "consistent_count": 48,
+        "consistency_rate": 1.0,
+        "bitwise_equal_inputs": 0,
+        "max_abs_error": 5.7220458984375e-06,
+        "mean_max_abs_error": 1.9838723043600717e-06,
+        "num_violations": 0,
+        "worst_index": 12
+      },
+      "silent_drift": false
+    }
+  ]
+}

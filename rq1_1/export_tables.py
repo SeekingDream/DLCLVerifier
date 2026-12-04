@@ -21,6 +21,7 @@ RAW_DIR = os.path.join(ROOT, "results", "rq1_1", "raw")
 SUMMARY_PATH = os.path.join(ROOT, "results", "rq1_1", "summary.json")
 SECURITY_PATH = os.path.join(RAW_DIR, "security_downstream.json")
 REPLAY_PATH = os.path.join(RAW_DIR, "witness_replay_verification.json")
+CROSS_HW_PATH = os.path.join(RAW_DIR, "cross_hardware.json")
 OUT_DIR = os.path.join(ROOT, "result")
 
 
@@ -274,13 +275,75 @@ def build_tables() -> Dict[str, Any]:
 
     written = [p1, p2, p3]
 
-    # Also build a multi-sheet XLSX workbook (uses openpyxl if installed, else stdlib zipfile)
-    xlsx_path = os.path.join(OUT_DIR, "rq1_1_results_by_hypothesis.xlsx")
+    # ------------------------------------------------------------------
+    # Cross-Hardware Deployment (RTX 6000 Ada vs AGX Orin vs Orin Nano Super)
+    # ------------------------------------------------------------------
     sheets = [
         ("H1_Silent_Drift", h1_headers, h1_rows),
         ("H2_Cross_Setting_Drift", h2_headers, h2_rows),
         ("H3_Security_Consequences", h3_headers, h3_rows),
     ]
+    if os.path.isfile(CROSS_HW_PATH):
+        with open(CROSS_HW_PATH, encoding="utf-8") as f:
+            xhw = json.load(f)
+        xhw_headers = [
+            "Workload ID",
+            "Tensor Program",
+            "Input Domain",
+            "Precision",
+            "Device Pair (Ref -> Target)",
+            "Status",
+            "Ordinary Consistency",
+            "Ordinary Bitwise-Equal Count",
+            "Ordinary Max L-inf Error",
+            "Fuzz Max L-inf Error",
+            "Targeted Probe Outcome",
+            "Targeted Max L-inf Error",
+            "Silent Drift",
+            "Saved Witness Path",
+            "Notes",
+        ]
+        xhw_rows = []
+        for r in xhw.get("comparisons", []):
+            if r.get("status") != "completed":
+                xhw_rows.append([
+                    r["workload_id"], r["program"], r["domain"], r["dtype"],
+                    r["pair_label"], "Planned", "N/A", "N/A", "N/A", "N/A",
+                    "Planned (not yet measured)", "N/A", "N/A", "N/A",
+                    r.get("reason", "Planned"),
+                ])
+                continue
+            o = r["ordinary"]
+            fz = r["fuzz"]
+            tgt = r.get("boundary") or r.get("stress")
+            if "num_flips" in tgt:
+                tgt_str = f"{tgt['num_flips']}/{tgt['n']} top-1 flips"
+            else:
+                tgt_str = f"{tgt['num_violations']}/{tgt['n']} viol. (tau={tgt['tolerance']:g})"
+            xhw_rows.append([
+                r["workload_id"],
+                r["program"],
+                r["domain"],
+                r["dtype"],
+                r["pair_label"],
+                "Completed",
+                f"{o['consistent_count']}/{o['n']} ({100.0 * o['consistency_rate']:.2f}%)",
+                f"{o['bitwise_equal_inputs']}/{o['n']}",
+                _fmt_sci(o["max_abs_error"]),
+                _fmt_sci(fz["max_abs_error"]),
+                tgt_str,
+                _fmt_sci(tgt["max_abs_error"]),
+                "Yes" if r["silent_drift"] else "No",
+                r.get("witness_path", "N/A"),
+                "Bit-identical weights/inputs (SHA-256 verified), batch_size=1, strict FP32/FP16, cudnn.deterministic=True",
+            ])
+        p4 = os.path.join(OUT_DIR, "cross_hardware_drift.csv")
+        _write_csv(p4, xhw_headers, xhw_rows)
+        written.append(p4)
+        sheets.append(("Cross_Hardware_Drift", xhw_headers, xhw_rows))
+
+    # Also build a multi-sheet XLSX workbook (uses openpyxl if installed, else stdlib zipfile)
+    xlsx_path = os.path.join(OUT_DIR, "rq1_1_results_by_hypothesis.xlsx")
     try:
         import openpyxl
         from openpyxl.styles import Font, PatternFill
