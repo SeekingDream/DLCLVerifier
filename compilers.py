@@ -657,7 +657,54 @@ def _cuda_toolkit_on_path():
 _TVM_SCHEDULES = ("fallback", "reduction", "default")
 
 
-def compile_tvm(model, example_inputs, schedule="fallback", fuse=False):
+def _tvm_tir_summary(lowered):
+    """Static summary of a lowered TVM Relax+TIR module for certifier soundness checks."""
+    tvm = _import_tvm()
+    T = tvm.tirx if hasattr(tvm, "tirx") else tvm.tir
+    has_init = False
+    has_non_serial_loop = False
+    no_extern_libs = True
+    n_primfuncs = 0
+
+    def walk_tir(node):
+        nonlocal has_init, has_non_serial_loop
+        stack = [node]
+        while stack:
+            n = stack.pop()
+            nm = type(n).__name__
+            if nm == "SBlock" and getattr(n, "init", None) is not None:
+                has_init = True
+            if nm == "For" and n.kind not in (T.ForKind.THREAD_BINDING, T.ForKind.SERIAL):
+                has_non_serial_loop = True
+            for k in ("a", "b", "value", "condition", "true_value", "false_value", "body",
+                      "block", "predicate", "then_case", "else_case", "min", "extent"):
+                v = getattr(n, k, None)
+                if v is not None and not isinstance(v, (int, float, str, bool)):
+                    stack.append(v)
+            for k in ("args", "indices", "seq", "iter_values"):
+                v = getattr(n, k, None)
+                if v is not None:
+                    stack.extend(list(v))
+
+    for gv in lowered.get_global_vars():
+        fn = lowered[gv]
+        if type(fn).__name__ == "PrimFunc":
+            n_primfuncs += 1
+            walk_tir(fn.body)
+        elif gv.name_hint == "main":
+            txt = fn.script()
+            if "call_dps_packed" in txt or "cublas" in txt or "cudnn" in txt:
+                no_extern_libs = False
+    return {
+        "n_primfuncs": n_primfuncs,
+        "all_serial_reductions": (not has_init) and (not has_non_serial_loop),
+        "has_init_blocks": has_init,
+        "has_non_serial_loops": has_non_serial_loop,
+        "no_extern_libs": no_extern_libs,
+    }
+
+
+def compile_tvm(model, example_inputs, schedule="fallback", fuse=None, opt_level=None):
     """Compile with TVM Relax for CUDA.
 
     Stage 1 (kept in `meta["tvm_lowered"]`, the program TVM generates code from): import the
@@ -668,18 +715,24 @@ def compile_tvm(model, example_inputs, schedule="fallback", fuse=False):
     * schedule="fallback": `dlight.gpu.Fallback` only. Output elements are bound to GPU
       threads; every reduction stays a serial loop over its reduce axes in the order of the
       TIR, on one float32 accumulator per output element.
-    * schedule="reduction": `Reduction`, `GeneralReduction`, then `Fallback`: plain reductions
-      (sum, mean) get dlight's cross-thread reduction schedule; GEMMs and convolutions stay
-      as in "fallback".
+    * schedule="reduction": `Reduction`, `GeneralReduction`, then `Fallback`: reductions get
+      dlight's cross-thread reduction schedule.
     * schedule="default": TVM's default rule list (Matmul, GEMV, Reduction, GeneralReduction,
       Fallback): tiled GEMMs with shared-memory staging. The TVM build bundled with TileLang
       0.1.15 fails to compile this schedule for CUDA (its loop vectorizer needs a target
       query that the build does not register).
 
+    `opt_level` (None, or 0/1/2/3): when specified, runs TVM passes under
+    `tvm.transform.PassContext(opt_level=opt_level)`, defaulting `fuse` to `opt_level >= 2`
+    and adding `DeadCodeElimination` at `opt_level >= 3`.
+
     Stage 2: TVM's own dataflow-lowering and finalization passes, code generation and nvcc.
     Nothing is dispatched to cuDNN or cuBLAS. Shapes are fixed to the example's.
     """
     import copy
+    if fuse is None:
+        fuse = bool(opt_level is not None and opt_level >= 2)
+    pass_opt = 0 if opt_level is None else int(opt_level)
     if next(iter(list(model.parameters()) + list(model.buffers())), None) is None:
         dev = example_inputs[0].device             # a model without weights: use the inputs'
         if dev.type != "cuda":
@@ -706,23 +759,27 @@ def compile_tvm(model, example_inputs, schedule="fallback", fuse=False):
     if fuse:
         passes += [relax.transform.AnnotateTIROpPattern(), relax.transform.FoldConstant(),
                    relax.transform.FuseOps(), relax.transform.FuseTIR()]
+    if opt_level is not None and opt_level >= 3:
+        passes += [relax.transform.DeadCodeElimination()]
     rules = {"fallback": [], "reduction": [dlight.gpu.Reduction(), dlight.gpu.GeneralReduction()],
              "default": [dlight.gpu.Matmul(), dlight.gpu.GEMV(), dlight.gpu.Reduction(),
                          dlight.gpu.GeneralReduction()]}[schedule] + [dlight.gpu.Fallback()]
     passes.append(dlight.ApplyDefaultSchedule(*rules))
-    with target:
+    with tvm.transform.PassContext(opt_level=pass_opt), target:
         lowered = tvm.transform.Sequential(passes)(mod)
 
-    @tvm.transform.module_pass(opt_level=0)
+    @tvm.transform.module_pass(opt_level=pass_opt)
     def finish(m, _ctx):
         with target:
             return tvm.transform.Sequential(list(cuda_pipeline.dataflow_lower_passes(target))
                                             + list(cuda_pipeline.finalize_passes(target)))(m)
 
     try:
-        executable = relax.build(lowered, target, relax_pipeline=finish)
+        with tvm.transform.PassContext(opt_level=pass_opt):
+            executable = relax.build(lowered, target, relax_pipeline=finish)
     except Exception as exc:
-        raise RuntimeError(f"TVM could not build schedule={schedule!r}, fuse={fuse} for CUDA: "
+        raise RuntimeError(f"TVM could not build schedule={schedule!r}, fuse={fuse}, "
+                           f"opt_level={opt_level} for CUDA: "
                            f"{str(exc).strip().splitlines()[-1][:300]}") from exc
     dev_id = dev.index if dev.index is not None else torch.cuda.current_device()
     vm = relax.VirtualMachine(executable, tvm.cuda(dev_id))
@@ -782,10 +839,17 @@ def compile_tvm(model, example_inputs, schedule="fallback", fuse=False):
 
     secs = time.time() - t + _warmup(run, example_inputs)
     opts = {"schedule": schedule, "fuse": fuse}
+    if opt_level is not None:
+        opts["opt_level"] = int(opt_level)
+    csrc = cuda_source(executable.mod)
+    summary = _tvm_tir_summary(lowered)
+    summary["cuda_sha256"] = hashlib.sha256(csrc.encode()).hexdigest()
+    summary["nvcc"] = str(toolkit)
+    summary["device"] = str(dev)
     meta = {"tvm_lowered": lowered, "tvm_target": str(target), "tvm_version": tvm.__version__,
-            "tvm_cuda_source": cuda_source(executable.mod), "tir_call": tir_call,
+            "tvm_cuda_source": csrc, "tir_call": tir_call,
             "tvm_kernel_source_identical": kernel_source_identical, "nvcc": toolkit,
-            "device": dev}
+            "tvm_tir_summary": summary, "device": dev}
     return Compiled("tvm", opts, run, secs, source_model=model, meta=meta)
 
 

@@ -28,7 +28,7 @@ from typing import Callable, Dict, List, Optional
 
 import numpy as np
 
-from .frontends import aten_name
+from .frontend import aten_name
 from .graph import GraphError, Node, TensorGraph, Value
 
 COMMUTATIVE = {"add", "mul", "max", "min", "eq", "ne", "and", "or"}

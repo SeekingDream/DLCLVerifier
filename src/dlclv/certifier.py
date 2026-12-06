@@ -30,7 +30,7 @@ import hashlib
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Optional, Sequence
 
-from .frontends import extract_graph
+from .frontend import extract_graph, extract_tree
 from .interpretation import ErrorTriple, UnitInterpreter, initial_triples, propagate
 from .matching import MatchResult, match_graphs
 from .outcomes import Inconclusive
@@ -71,7 +71,7 @@ class CertifierConfig:
     require_known_orders: bool = False     # inconclusive when an accumulation's order is
                                            # neither known nor established by a probe (default:
                                            # bound it over every order and list it in notes)
-    method: str = "backsub"                # backsub (per element, relational) | interval
+    method: str = "backsub"                # backsub | backward_block | interval
     guarantee: str = "formal"              # formal (worst case) | probabilistic (backsub only)
     confidence: float = 1e-6               # probabilistic: failure probability lambda
     analysis_dtype: str = "float32"        # backsub coefficients: float32 (+inflation) | float64
@@ -87,6 +87,15 @@ class CertifierConfig:
     relu_point_slope: bool = True          # unstable ReLU close to one side: slope 0 or 1
     signed_accumulation: bool = True       # node magnitudes from signed partial sums
                                            # (False: sums of leaf magnitudes)
+    zonotope_generators: int = 256         # max shared noise symbols per zonotope (0: disable)
+    backward_opt_steps: int = 25           # backward_block: Adam steps for coupled (x, delta) planes
+    backward_alpha_steps: int = 12         # backward_block: Adam steps for alpha-CROWN value ranges
+    backward_inter_window: int = 0         # backward_block: optional window for wide (>2048) intermediate layers (0: full depth)
+    input_splits: int = 0                  # BaB input splitting budget (0: single pass, >0: max splits)
+    split_heuristic: str = "sb"            # sb (Smart Branching) | fsb (Filtered SB) | longest
+    split_fsb_topk: int = 4                # FSB candidate lookahead count
+    split_clip: bool = True                # Clip-and-Verify linear domain clipping when epsilon is set
+    split_opt_on_leaves: bool = False      # run coupled Adam opt during BaB tree search (False: fast leaves + opt worst)
 
     @classmethod
     def from_any(cls, configure) -> "CertifierConfig":
@@ -176,6 +185,7 @@ class TensorProgramCertifier:
         self.config = CertifierConfig.from_any(configure)
         self._examples = None
         self._graphs = None
+        self._trees = None
         self._match = None
 
     def example_inputs(self):
@@ -197,6 +207,21 @@ class TensorProgramCertifier:
             g2 = extract_graph(self.tensor_program_2, x, name="program_2", check=chk)
             self._graphs = (g1, g2)
         return self._graphs
+
+    def extract_trees(self, *, mode: str = "primitive", probe_kernels: bool = False,
+                      allow_opaque: bool = True):
+        """Extract `ComputationalTree` objects (graph + explicit arithmetic tree) for both programs."""
+        if self._trees is None:
+            x = self.example_inputs()
+            chk = self.config.check_extraction
+            t1 = extract_tree(self.tensor_program_1, x, name="program_1", check=chk,
+                              mode=mode, probe_kernels=probe_kernels, allow_opaque=allow_opaque)
+            t2 = extract_tree(self.tensor_program_2, x, name="program_2", check=chk,
+                              mode=mode, probe_kernels=probe_kernels, allow_opaque=allow_opaque)
+            self._trees = (t1, t2)
+            if self._graphs is None:
+                self._graphs = (t1.graph, t2.graph)
+        return self._trees
 
     def probe_eager_orders(self, accept: bool = True, **probe_options) -> dict:
         """Rebuild the accumulation order of the PyTorch-eager linear layers of both programs
@@ -255,7 +280,7 @@ class TensorProgramCertifier:
         probe = self.config.probe_orders
         probe_report = None
         if (ref == "eager" if probe is None else probe) and self.config.interpreter is None \
-                and self.config.method == "backsub":
+                and self.config.method in ("backsub", "backward_block"):
             probe_report = self.probe_eager_orders()
         cfg = dataclasses.replace(self.config, device=self._device(),
                                   reference="exact" if ref == "exact" else "program_1")
@@ -285,12 +310,21 @@ class TensorProgramCertifier:
             return inconclusive(Inconclusive.UNSUPPORTED_OPERATOR,
                                 f"match has {len(m.ambiguities)} ambiguities; set "
                                 "allow_ambiguous=True after reviewing them")
-        if cfg.reference == "exact" and (cfg.method != "backsub" or cfg.interpreter is not None):
-            raise ValueError("reference='exact' needs method='backsub'")
-        if cfg.method == "backsub" and cfg.interpreter is None:
-            from .backsub import BacksubAnalyzer
-            an = BacksubAnalyzer(m, self.input_domain, cfg, self.example_inputs())
-            interp, name = an, "BacksubAnalyzer"
+        if cfg.reference == "exact" and (cfg.method not in ("backsub", "backward_block") or cfg.interpreter is not None):
+            raise ValueError("reference='exact' needs method='backsub' or 'backward_block'")
+        if cfg.method in ("backsub", "backward_block") and cfg.interpreter is None:
+            if cfg.input_splits > 0:
+                from .input_split import InputSplitCertifier
+                an = InputSplitCertifier(m, self.input_domain, cfg, self.example_inputs())
+                interp, name = an, f"InputSplitCertifier({cfg.split_heuristic})"
+            elif cfg.method == "backward_block":
+                from .backward_diff import BackwardBlockAnalyzer
+                an = BackwardBlockAnalyzer(m, self.input_domain, cfg, self.example_inputs())
+                interp, name = an, "BackwardBlockAnalyzer"
+            else:
+                from .backsub import BacksubAnalyzer
+                an = BacksubAnalyzer(m, self.input_domain, cfg, self.example_inputs())
+                interp, name = an, "BacksubAnalyzer"
             try:
                 trip = an.run()
             except InconclusiveError as e:
@@ -298,7 +332,7 @@ class TensorProgramCertifier:
             except fpm.UnsupportedFormat as e:
                 return inconclusive(Inconclusive.UNSUPPORTED_PATH, str(e))
             outs = [ErrorTriple(lo, hi, d) for lo, hi, d in trip]
-            unknown = sorted(an.oracle.unknown_orders)
+            unknown = sorted(an.unknown_orders if hasattr(an, "unknown_orders") else an.oracle.unknown_orders)
             notes = [str(an.stats), f"reference: {ref}"]
             if unknown:
                 notes.append("order unknown, bounded over every order: " + "; ".join(unknown))
@@ -315,7 +349,7 @@ class TensorProgramCertifier:
                                       unit_reports=an.reports, notes=notes,
                                       guarantee=cfg.guarantee)
             return self._finish(res, cfg)
-        if cfg.method not in ("backsub", "interval"):
+        if cfg.method not in ("backsub", "backward_block", "interval"):
             raise ValueError(f"unknown method {cfg.method!r}")
         env = initial_triples(m, self.input_domain)
         try:

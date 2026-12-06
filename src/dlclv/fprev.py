@@ -553,7 +553,7 @@ def eager_linear_evidence(graphs, device: str = "cuda", **probe_options):
     Returns (evidence, failures): `evidence` maps `linear_key` to `OrderEvidence`, ready for
     `CertifierConfig.order_evidence`; `failures` maps the keys whose order could not be
     established to the reason (those calls keep the any-order bound)."""
-    from .frontends import aten_name
+    from .frontend import aten_name
     evidence, failures = {}, {}
     pin = (tuple(sorted(_pinned(device).items())), tuple(sorted(probe_options.items())))
     for g in graphs:

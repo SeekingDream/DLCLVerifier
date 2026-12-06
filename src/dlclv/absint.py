@@ -61,7 +61,7 @@ DSL_BACKENDS = {"triton", "tilelang"}
 # (for example "inductor", whose generated kernels fuse operations and may contract a*b+c into
 # an FMA) must not be bounded with these rules.
 MODELED_BACKENDS = {"eager", "torch", "torch.export", "triton", "tilelang", "onnxruntime_gpu",
-                    "onnx"}
+                    "onnx", "tvm"}
 
 
 def unmodeled_backends(match) -> list:
@@ -249,6 +249,8 @@ class OrderOracle:
 
     def order(self, impl: dict, source_op: str, op: str, n: int, key=None):
         backend = impl.get("backend", "unknown")
+        if backend == "tvm":
+            return self._tvm_order(impl, source_op, op, n)
         if op in ("matmul", "conv"):
             if backend in DSL_BACKENDS and _base_op(source_op) in SWAPPED_SOURCE and \
                     getattr(self.cfg, "trust_dsl_kernel_order", True):
@@ -290,6 +292,30 @@ class OrderOracle:
         self.assumptions.add(f"{backend} split_k partial sums are combined by torch.sum in an "
                              "unknown order")
         return fpm.Chunks(ranges, inner, fpm.AnyTree("separate"))
+
+    def _tvm_order(self, impl: dict, source_op: str, op: str, n: int):
+        if not impl.get("tir_no_extern_libs", False):
+            raise _unsupported_path("TVM Relax module calls external vendor libraries; TIR-level "
+                                    "reduction order is unavailable")
+        if impl.get("tir_all_serial_reductions", False):
+            if op in ("matmul", "conv"):
+                self.assumptions.add(
+                    "tvm scheduled TIR (dlight.gpu.Fallback, no cuBLAS/cuDNN): each matmul/conv "
+                    "output is a sequential fp32 FMA chain over its reduction axes from a zero "
+                    "accumulator (verified statically from lowered TIR)")
+                return fpm.Known(self._sequential(n), "fma", evidence="tvm scheduled TIR")
+            self.assumptions.add(
+                "tvm scheduled TIR (dlight.gpu.Fallback): each reduction is a sequential fp32 "
+                "sum over its reduction axes from a zero accumulator (verified statically from "
+                "lowered TIR)")
+            return fpm.Known(self._sequential(n), "separate", evidence="tvm scheduled TIR")
+        if op == "conv":
+            self.assumptions.add(
+                "tvm scheduled TIR (no cuBLAS/cuDNN): convolution is lowered to TIR loops (sum "
+                "of products, no Winograd/FFT); cross-thread reduction order bounded over all "
+                "binary trees")
+        self.unknown_orders.add(f"tvm {_base_op(source_op) or op} ({n} terms, cross-thread TIR)")
+        return fpm.AnyTree("either" if op in ("matmul", "conv") else "separate")
 
 
 # --------------------------------------------------------------------------------------------
@@ -340,6 +366,9 @@ class FloatErrorInterpreter(UnitInterpreter):
                                  "(compilers.compile_ort)")
         if "onnx" in backends:
             self.assumptions.add("ONNX program executed in fp32 without TF32 or fast math")
+        if "tvm" in backends:
+            self.assumptions.add("TVM Relax CUDA: legalized to scheduled TIR (no cuBLAS/cuDNN), "
+                                 "IEEE 754 binary32 with nvcc FMA contraction")
         self.assumptions.add("IEEE 754 binary32/64, round to nearest even, gradual underflow, "
                              "no fast-math contraction except FMA where stated")
 
@@ -637,6 +666,8 @@ class FloatErrorInterpreter(UnitInterpreter):
             for o in n.meta.get("origins", ()):
                 src = st.src[j].nodes.get(o)
                 impl = src.meta.get("impl", st.src[j].meta.get("impl", {})) if src else {}
+                if impl.get("backend") == "tvm" and impl.get("fuse", False):
+                    return False
                 if st.compute_count[j][o] == 1:
                     continue
                 if impl.get("backend") in DSL_BACKENDS and _base_op(src.op) in SWAPPED_SOURCE and \

@@ -228,3 +228,36 @@ def test_torch_compile_graph_break_is_rejected():
     c = _inductor(Branch(), x)
     with pytest.raises(ExtractionError, match="graph"):
         extract_graph(c, x)
+
+
+def test_unified_frontend_extract_tree_primitive_and_opaque():
+    from dlclv.frontend import ComputationalTree, UnsupportedReconstruction, extract_tree
+
+    class PurePrim(nn.Module):
+        def forward(self, x):
+            return (x * 2.0) + (x - 1.0)
+
+    x = ex((4, 4))
+    t_prim = extract_tree(PurePrim().eval(), x, name="pure_prim")
+    assert isinstance(t_prim, ComputationalTree)
+    assert not t_prim.opaque
+    assert t_prim.reconstructed is not None
+    assert t_prim.code is not None and len(t_prim.graph.nodes) >= 3
+    assert "explicit-primitive" in t_prim.summary()
+
+    # Unprobed Linear is opaque in strict primitive mode: allow_opaque=True preserves graph
+    lin = nn.Linear(8, 4).eval()
+    xl = ex((8,))
+    t_opaque = extract_tree(lin, xl, name="opaque_lin", allow_opaque=True)
+    assert t_opaque.opaque and t_opaque.opaque_reason
+    assert len(t_opaque.graph.nodes) >= 1
+    assert "opaque" in t_opaque.summary()
+    with pytest.raises(UnsupportedReconstruction):
+        extract_tree(lin, xl, allow_opaque=False)
+
+    # Certifier.extract_trees() integrates with unified frontend
+    cert = TensorProgramCertifier(PurePrim().eval(), PurePrim().eval(), Box((4, 4)),
+                                  {"example_inputs": x})
+    t1, t2 = cert.extract_trees()
+    assert not t1.opaque and not t2.opaque
+    assert cert.extract_graphs() == (t1.graph, t2.graph)

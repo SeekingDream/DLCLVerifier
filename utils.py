@@ -610,17 +610,19 @@ def search_max_diff(tensor_prog_1, tensor_prog_2, input_domain: InputDomain, bud
     sampling (`diff_testing`), still never a certificate.
 
     Every point is run on its own (batch size 1, the certified shape). The budget of program
-    runs is spent in four phases:
+    runs is spent in five phases:
 
-      uniform   uniform random points, as `diff_testing`
-      corners   random vertices of the box: large magnitudes give large partial sums, and
-                rounding errors scale with them
-      gradient  with `model` (the eager module), the vertices that push one output up or down
-                (the sign of d out_c / d x at the centre of the box): the terms of that output
-                stop cancelling
-      climb     hill climbing from the best points: resample a few coordinates, push a few to
-                the box boundary, or move a few by some ulps; keep a change that does not
-                lower the difference
+      uniform     uniform random points, as `diff_testing`
+      structured  coherent extreme inputs (all-lo/hi, per-channel extremes, checkerboards,
+                  stripes, block-constant corners, and random vertices) that align with conv/
+                  linear kernels and inflate partial sums
+      pgd         multi-step projected gradient ascent on `model` maximizing output logit
+                  magnitudes, targeted worst-error classes, and internal layer activation
+                  energy across all Conv/Linear layers
+      gradient    signed-gradient box vertices at the center and best witness
+      climb       directed SPSA (black-box 2-point finite-difference ascent on |out1 - out2|),
+                  sensitivity-guided flips, spatial patch/channel moves, sparse resamples, and
+                  ULP micro-perturbations from the top seeds
 
     Returns the largest difference found. With `return_details=True`: a dict with it, the
     uniform-only maximum, the phase that found it, the number of runs, and the witness input.
@@ -632,87 +634,381 @@ def search_max_diff(tensor_prog_1, tensor_prog_2, input_domain: InputDomain, bud
     his = [torch.as_tensor(hi, dtype=torch.float64).expand(sh).clone()
            for hi, sh in zip(input_domain.upper, input_domain.shapes)]
     floats = [dt.is_floating_point for dt in input_domain.dtypes]
-    state = {"best": -1.0, "phase": "", "witness": None, "evals": 0, "uniform": -1.0}
+    state = {"best": -1.0, "phase": "", "witness": None, "evals": 0, "uniform": -1.0,
+             "worst_idx": 0}
 
     def run(xs, phase):
         assert input_domain.contains(xs), "search point outside the input domain"
         with torch.no_grad():
             dx = tuple(x.to(device) for x in xs)
-            err = _output_error(tensor_prog_1(*dx), tensor_prog_2(*dx)).max().item()
+            err_v = _output_error(tensor_prog_1(*dx), tensor_prog_2(*dx)).reshape(-1)
+            idx = int(err_v.argmax().item())
+            err = float(err_v[idx].item())
         state["evals"] += 1
         if err > state["best"]:
-            state.update(best=err, phase=phase, witness=tuple(x.clone() for x in xs))
+            state.update(best=err, phase=phase, witness=tuple(x.clone() for x in xs),
+                         worst_idx=idx)
         return err
 
     is_point = all(bool((lo == hi).all()) for lo, hi in zip(los, his))
-    n_uniform = 1 if is_point else max(1, budget // 4)
+    n_uniform = 1 if is_point else max(1, budget // 6)
     pool = []
     for _ in range(n_uniform):
         xs = input_domain.sample(1, gen)
         pool.append((run(xs, "uniform"), xs))
     state["uniform"] = state["best"]
-    if not is_point:
+
+    if not is_point and state["evals"] < budget:
         base = input_domain.sample(1, gen)             # integer inputs stay at this sample
 
-        def vertex(choose_hi):
-            return tuple(_into_box(torch.where(c, hi, lo).to(dt), lo, hi)[None] if f else b
-                         for c, lo, hi, dt, f, b in zip(choose_hi, los, his,
+        def clamp_tuple(vals):
+            return tuple(_into_box(v.to(dt), lo, hi)[None] if f else b
+                         for v, lo, hi, dt, f, b in zip(vals, los, his,
                                                         input_domain.dtypes, floats, base))
 
-        for _ in range(budget // 8):
-            xs = vertex([torch.rand(lo.shape, generator=gen) < 0.5 for lo in los])
+        def vertex(choose_hi):
+            return clamp_tuple([torch.where(c, hi, lo) if f else None
+                                for c, lo, hi, f in zip(choose_hi, los, his, floats)])
+
+        # Phase 2: Coherent structured extremes + random corners
+        struct_cands = [
+            [torch.zeros(lo.shape, dtype=torch.bool) for lo in los],
+            [torch.ones(lo.shape, dtype=torch.bool) for lo in los],
+        ]
+        # Per-channel extreme combinations & spatial frequency patterns for 3D (C,H,W) inputs
+        for c_pattern in range(1, 7):
+            ch = []
+            for lo, f in zip(los, floats):
+                if f and lo.ndim == 3 and lo.shape[0] <= 8:
+                    bits = torch.tensor([(c_pattern >> k) & 1 for k in range(lo.shape[0])],
+                                        dtype=torch.bool).view(-1, 1, 1).expand(lo.shape)
+                    ch.append(bits)
+                else:
+                    ch.append(torch.rand(lo.shape, generator=gen) < 0.5)
+            struct_cands.append(ch)
+        for pat_id in range(5):
+            ch = []
+            for lo, f in zip(los, floats):
+                if f and lo.ndim == 3:
+                    _, H, W = lo.shape
+                    yy = torch.arange(H).view(1, H, 1)
+                    xx = torch.arange(W).view(1, 1, W)
+                    if pat_id == 0:
+                        m = ((yy + xx) % 2 == 0)
+                    elif pat_id == 1:
+                        m = (yy % 2 == 0)
+                    elif pat_id == 2:
+                        m = (xx % 2 == 0)
+                    elif pat_id == 3:
+                        m = (((yy // 2) + (xx // 2)) % 2 == 0)
+                    else:
+                        m = (((yy // 4) + (xx // 4)) % 2 == 0)
+                    ch.append(m.expand(lo.shape))
+                else:
+                    ch.append(torch.rand(lo.shape, generator=gen) < 0.5)
+            struct_cands.append(ch)
+        for ch in struct_cands:
+            if state["evals"] >= budget:
+                break
+            xs = vertex(ch)
+            pool.append((run(xs, "structured"), xs))
+
+        # Block-constant random corners (spatially coherent) + random pixel corners
+        n_corners = min(budget - state["evals"], max(8, budget // 10))
+        for ci in range(n_corners):
+            if state["evals"] >= budget:
+                break
+            ch = []
+            for lo, f in zip(los, floats):
+                if f and lo.ndim == 3 and ci % 2 == 0:
+                    C, H, W = lo.shape
+                    bh = int(torch.randint(2, max(3, min(9, H + 1)), (1,), generator=gen))
+                    bw = int(torch.randint(2, max(3, min(9, W + 1)), (1,), generator=gen))
+                    gh, gw = (H + bh - 1) // bh, (W + bw - 1) // bw
+                    grid = torch.rand((C, gh, gw), generator=gen) < 0.5
+                    m = grid.repeat_interleave(bh, dim=1).repeat_interleave(bw, dim=2)[:, :H, :W]
+                    ch.append(m)
+                else:
+                    ch.append(torch.rand(lo.shape, generator=gen) < 0.5)
+            xs = vertex(ch)
             pool.append((run(xs, "corners"), xs))
-        if model is not None and any(floats):
-            centre = [((lo + hi) / 2).to(dt)[None].to(device).requires_grad_(f)
-                      if f else b.to(device)
-                      for lo, hi, dt, f, b in zip(los, his, input_domain.dtypes, floats, base)]
+
+        # Phase 3: Multi-step PGD on eager model (logit magnitudes, worst classes, layer energy)
+        sens_maps = None
+        if model is not None and any(floats) and state["evals"] < budget:
+            pgd_budget = min(budget - state["evals"], max(16, budget // 4))
+            pgd_start_evals = state["evals"]
+            los_d = [lo.to(device=device, dtype=dt) if f else None
+                     for lo, dt, f in zip(los, input_domain.dtypes, floats)]
+            his_d = [hi.to(device=device, dtype=dt) if f else None
+                     for hi, dt, f in zip(his, input_domain.dtypes, floats)]
+            spans_d = [(hi - lo) if f else None for lo, hi, f in zip(los_d, his_d, floats)]
+
+            def to_cpu_tuple(cur):
+                return tuple(_into_box(x[0].detach().cpu(), lo, hi)[None] if f else b
+                             for x, lo, hi, f, b in zip(cur, los, his, floats, base))
+
+            def run_pgd(init_xs, loss_fn, steps=12, eval_every=4):
+                cur = [x.to(device).detach().clone() for x in init_xs]
+                for step in range(steps):
+                    if state["evals"] - pgd_start_evals >= pgd_budget or state["evals"] >= budget:
+                        break
+                    req = [c.detach().requires_grad_(f) for c, f in zip(cur, floats)]
+                    try:
+                        with torch.enable_grad():
+                            loss = loss_fn(req)
+                            f_req = [x for x, f in zip(req, floats) if f]
+                            grads = torch.autograd.grad(loss, f_req, allow_unused=True)
+                    except Exception:
+                        break
+                    it = iter(grads)
+                    step_scale = 0.25 * (0.85 ** step)
+                    nxt = []
+                    for c, lo_d, hi_d, sp_d, f in zip(cur, los_d, his_d, spans_d, floats):
+                        if not f:
+                            nxt.append(c)
+                            continue
+                        g = next(it)
+                        if g is None:
+                            nxt.append(c)
+                            continue
+                        # Mix signed-gradient step (FGSM/PGD) with small noise escape
+                        upd = c + (step_scale * sp_d) * torch.sign(g)
+                        nxt.append(torch.clamp(upd, lo_d, hi_d).detach())
+                    cur = nxt
+                    if (step + 1) % eval_every == 0 or step == steps - 1:
+                        xs_c = to_cpu_tuple(cur)
+                        pool.append((run(xs_c, "pgd"), xs_c))
+
+            # Collect top-magnitude output classes at center and best witness
+            centre_xs = clamp_tuple([(lo + hi) / 2 for lo, hi in zip(los, his)])
+            top_classes = [state["worst_idx"]]
             try:
-                with torch.enable_grad():
-                    out = model(*centre).flatten()
-                    grads = []
-                    for c in range(min(out.numel(), max(1, budget // 16))):
-                        gr = torch.autograd.grad(out[c], [x for x, f in zip(centre, floats) if f],
-                                                 retain_graph=True, allow_unused=True)
-                        grads.append(gr)
+                with torch.no_grad():
+                    out_c = model(*tuple(x.to(device) for x in centre_xs)).flatten()
+                    n_out = out_c.numel()
+                    k_top = min(n_out, 6)
+                    top_classes += out_c.abs().topk(k_top).indices.tolist()
+                    if state["witness"] is not None:
+                        out_w = model(*tuple(x.to(device) for x in state["witness"])).flatten()
+                        top_classes += out_w.abs().topk(k_top).indices.tolist()
             except Exception:
-                grads = []
-            for gr in grads:
+                n_out = 1
+            seen_c = []
+            for c_idx in top_classes:
+                if c_idx not in seen_c:
+                    seen_c.append(c_idx)
+
+            # 3a. PGD maximizing overall output L2 energy & L_inf magnitude from diverse starts
+            starts = [centre_xs]
+            if state["witness"] is not None:
+                starts.append(state["witness"])
+            for _ in range(3):
+                starts.append(input_domain.sample(1, gen))
+            for st_idx, s_xs in enumerate(starts):
+                if state["evals"] - pgd_start_evals >= pgd_budget:
+                    break
+                if st_idx % 2 == 0:
+                    run_pgd(s_xs, lambda req: model(*req).flatten().pow(2).sum(),
+                            steps=12, eval_every=4)
+                else:
+                    run_pgd(s_xs, lambda req: model(*req).flatten().abs().max(),
+                            steps=12, eval_every=4)
+
+            # 3b. PGD maximizing internal Conv/Linear activation energy (inflates partial sums)
+            act_buf = []
+            hooks = []
+            try:
+                for mod in model.modules():
+                    if isinstance(mod, (torch.nn.Conv1d, torch.nn.Conv2d, torch.nn.Linear)):
+                        hooks.append(mod.register_forward_hook(
+                            lambda _m, _i, o: act_buf.append(o.pow(2).mean())
+                        ))
+                if hooks:
+                    def act_energy_loss(req):
+                        act_buf.clear()
+                        out_t = model(*req)
+                        return sum(act_buf) + out_t.flatten().pow(2).mean()
+
+                    for s_xs in [centre_xs, state["witness"] or centre_xs,
+                                 input_domain.sample(1, gen)]:
+                        if state["evals"] - pgd_start_evals >= pgd_budget:
+                            break
+                        run_pgd(s_xs, act_energy_loss, steps=12, eval_every=4)
+            finally:
+                for h in hooks:
+                    h.remove()
+
+            # 3c. Targeted PGD + signed-gradient vertices for worst-error & top-magnitude classes
+            for c_idx in seen_c[:8]:
+                if state["evals"] - pgd_start_evals >= pgd_budget:
+                    break
                 for sign in (1.0, -1.0):
-                    it = iter(gr)
-                    choose = []
-                    for lo, f in zip(los, floats):
-                        gk = next(it) if f else None
-                        choose.append(torch.zeros(lo.shape, dtype=torch.bool) if gk is None
-                                      else (sign * gk[0].cpu() > 0))
-                    xs = vertex(choose)
-                    pool.append((run(xs, "gradient"), xs))
+                    if state["evals"] - pgd_start_evals >= pgd_budget:
+                        break
+                    s_xs = state["witness"] if (sign > 0 and state["witness"] is not None) \
+                        else centre_xs
+                    run_pgd(s_xs, lambda req, ci=c_idx, sg=sign: sg * model(*req).flatten()[ci],
+                            steps=8, eval_every=4)
+
+            # 3d. Signed-gradient vertex jumps at center & best witness (fast 1-step corners)
+            for base_xs in [centre_xs, state["witness"]]:
+                if base_xs is None or state["evals"] >= budget:
+                    continue
+                req = [x.to(device).detach().requires_grad_(f) for x, f in zip(base_xs, floats)]
+                try:
+                    with torch.enable_grad():
+                        out = model(*req).flatten()
+                        f_req = [x for x, f in zip(req, floats) if f]
+                        target_cs = list(dict.fromkeys([state["worst_idx"]] + seen_c[:6]))
+                        grads = []
+                        for c_idx in target_cs:
+                            if c_idx < out.numel():
+                                grads.append(torch.autograd.grad(
+                                    out[c_idx], f_req, retain_graph=True, allow_unused=True))
+                except Exception:
+                    grads = []
+                for gi, gr in enumerate(grads):
+                    if gi == 0 and base_xs is state["witness"]:
+                        # Cache sensitivity map from worst_idx at best witness for hill climbing
+                        it_s = iter(gr)
+                        sens_maps = []
+                        for lo, f in zip(los, floats):
+                            gk = next(it_s) if f else None
+                            if gk is not None:
+                                sm = gk[0].detach().abs().cpu().double()
+                                ssum = float(sm.sum().item())
+                                sens_maps.append((sm / ssum) if ssum > 0 else None)
+                            else:
+                                sens_maps.append(None)
+                    for sign in (1.0, -1.0):
+                        if state["evals"] >= budget:
+                            break
+                        it = iter(gr)
+                        choose = []
+                        for lo, f in zip(los, floats):
+                            gk = next(it) if f else None
+                            choose.append(torch.zeros(lo.shape, dtype=torch.bool) if gk is None
+                                          else (sign * gk[0].cpu() > 0))
+                        xs = vertex(choose)
+                        pool.append((run(xs, "gradient"), xs))
+
+        # Phase 4: Directed SPSA + Sensitivity-Guided + Patch/Channel + ULP Hill Climbing
         pool.sort(key=lambda t: -t[0])
-        fronts = [[e, tuple(x.clone() for x in xs)] for e, xs in pool[:4]]
+        fronts = [[e, tuple(x.clone() for x in xs)] for e, xs in pool[:6]]
+        climb_start = state["evals"]
+        climb_total = max(1, budget - climb_start)
         k = 0
         while state["evals"] < budget and fronts:
             fr = fronts[k % len(fronts)]
+            prog = (state["evals"] - climb_start) / climb_total
+            move = k % 5
             k += 1
+
+            if move == 0 and state["evals"] + 2 <= budget:
+                # Black-box 2-point SPSA directly on |out1 - out2|
+                alpha_frac = 0.15 * (0.002 ** prog)
+                dirs = []
+                plus_vals, minus_vals = [], []
+                for x, lo, hi, f in zip(fr[1], los, his, floats):
+                    if not f:
+                        dirs.append(None)
+                        plus_vals.append(None)
+                        minus_vals.append(None)
+                        continue
+                    u = torch.where(torch.rand(lo.shape, generator=gen) < 0.5, 1.0, -1.0)
+                    # Optionally sparsify direction half the time
+                    if k % 2 == 0:
+                        u = u * (torch.rand(lo.shape, generator=gen) < 0.15).double()
+                    step = alpha_frac * (hi - lo) * u
+                    x64 = x[0].double()
+                    dirs.append(step)
+                    plus_vals.append(x64 + step)
+                    minus_vals.append(x64 - step)
+                x_p = clamp_tuple(plus_vals)
+                x_m = clamp_tuple(minus_vals)
+                e_p = run(x_p, "climb_spsa")
+                e_m = run(x_m, "climb_spsa")
+                best_e, best_x = (e_p, x_p) if e_p >= e_m else (e_m, x_m)
+                if e_p != e_m and state["evals"] < budget:
+                    sg = 1.0 if e_p > e_m else -1.0
+                    step_vals = [x[0].double() + (2.0 * sg) * d if f else None
+                                 for x, d, f in zip(fr[1], dirs, floats)]
+                    x_s = clamp_tuple(step_vals)
+                    e_s = run(x_s, "climb_spsa")
+                    if e_s > best_e:
+                        best_e, best_x = e_s, x_s
+                if best_e >= fr[0]:
+                    fr[0], fr[1] = best_e, best_x
+                continue
+
             new = []
-            move = int(torch.randint(0, 3, (1,), generator=gen))
-            for x, lo, hi, dt, f in zip(fr[1], los, his, input_domain.dtypes, floats):
+            for idx_in, (x, lo, hi, dt, f) in enumerate(
+                    zip(fr[1], los, his, input_domain.dtypes, floats)):
                 if not f:
                     new.append(x)
                     continue
-                frac = float(torch.rand(1, generator=gen)) * 0.1 + 0.002
-                pick = torch.rand(lo.shape, generator=gen) < frac
-                if move == 0:        # resample
-                    val = (lo + torch.rand(lo.shape, dtype=torch.float64, generator=gen)
-                           * (hi - lo)).to(dt)
-                elif move == 1:      # to the boundary
-                    val = torch.where(torch.rand(lo.shape, generator=gen) < 0.5, lo, hi).to(dt)
-                else:                # a few ulps
-                    val = x[0].clone()
+                x0 = x[0].clone()
+                if move == 1:
+                    # Coherent spatial patch / channel mutation (or contiguous slice)
+                    if lo.ndim == 3:
+                        C, H, W = lo.shape
+                        ph = int(torch.randint(1, max(2, H // 2 + 1), (1,), generator=gen))
+                        pw = int(torch.randint(1, max(2, W // 2 + 1), (1,), generator=gen))
+                        r0 = int(torch.randint(0, max(1, H - ph + 1), (1,), generator=gen))
+                        c0 = int(torch.randint(0, max(1, W - pw + 1), (1,), generator=gen))
+                        ch_sel = int(torch.randint(0, C + 1, (1,), generator=gen))
+                        mode_p = int(torch.randint(0, 3, (1,), generator=gen))
+                        slc = (slice(None) if ch_sel == C else ch_sel,
+                               slice(r0, r0 + ph), slice(c0, c0 + pw))
+                        if mode_p == 0:
+                            x0[slc] = hi[slc].to(dt)
+                        elif mode_p == 1:
+                            x0[slc] = lo[slc].to(dt)
+                        else:
+                            t_r = float(torch.rand(1, generator=gen))
+                            x0[slc] = (lo[slc] + t_r * (hi[slc] - lo[slc])).to(dt)
+                    else:
+                        n_el = x0.numel()
+                        span_s = int(torch.randint(1, max(2, n_el // 4 + 1), (1,), generator=gen))
+                        st_s = int(torch.randint(0, max(1, n_el - span_s + 1), (1,), generator=gen))
+                        xf, lof, hif = x0.reshape(-1), lo.reshape(-1), hi.reshape(-1)
+                        if float(torch.rand(1, generator=gen)) < 0.5:
+                            xf[st_s:st_s + span_s] = hif[st_s:st_s + span_s].to(dt)
+                        else:
+                            xf[st_s:st_s + span_s] = lof[st_s:st_s + span_s].to(dt)
+                    new.append(_into_box(x0, lo, hi)[None])
+                elif move == 2 and sens_maps is not None and sens_maps[idx_in] is not None:
+                    # Sensitivity-guided boundary flip on highest-|grad| coordinates
+                    sm = sens_maps[idx_in].reshape(-1)
+                    n_pick = max(1, int(sm.numel() * (float(torch.rand(1, generator=gen)) * 0.05 + 0.002)))
+                    inds = torch.multinomial(sm.clamp(min=1e-12), min(n_pick, sm.numel()),
+                                             replacement=False, generator=gen)
+                    xf, lof, hif = x0.reshape(-1), lo.reshape(-1), hi.reshape(-1)
+                    choose_hi = torch.rand(inds.shape, generator=gen) < 0.5
+                    xf[inds] = torch.where(choose_hi, hif[inds], lof[inds]).to(dt)
+                    new.append(_into_box(x0, lo, hi)[None])
+                elif move == 3:
+                    # Sparse random resample or boundary push
+                    frac = float(torch.rand(1, generator=gen)) * 0.1 + 0.002
+                    pick = torch.rand(lo.shape, generator=gen) < frac
+                    if float(torch.rand(1, generator=gen)) < 0.5:
+                        val = (lo + torch.rand(lo.shape, dtype=torch.float64, generator=gen)
+                               * (hi - lo)).to(dt)
+                    else:
+                        val = torch.where(torch.rand(lo.shape, generator=gen) < 0.5, lo, hi).to(dt)
+                    new.append(_into_box(torch.where(pick, val, x0), lo, hi)[None])
+                else:
+                    # ULP micro-perturbation (1..8 ulps via nextafter)
+                    frac = float(torch.rand(1, generator=gen)) * 0.08 + 0.002
+                    pick = torch.rand(lo.shape, generator=gen) < frac
+                    val = x0.clone()
                     up = torch.rand(lo.shape, generator=gen) < 0.5
                     inf = torch.tensor(float("inf"), dtype=dt)
-                    for _ in range(int(torch.randint(1, 4, (1,), generator=gen))):
+                    for _ in range(int(torch.randint(1, 9, (1,), generator=gen))):
                         val = torch.where(up, torch.nextafter(val, inf),
                                           torch.nextafter(val, -inf))
-                new.append(_into_box(torch.where(pick, val, x[0]), lo, hi)[None])
+                    new.append(_into_box(torch.where(pick, val, x0), lo, hi)[None])
             new = tuple(new)
             e = run(new, "climb")
             if e >= fr[0]:

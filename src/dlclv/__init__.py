@@ -1,13 +1,15 @@
-"""DLCLVerifier evaluation scaffold.
+"""DLCLVerifier: differential floating-point verification and computational-tree extraction.
 
-Implemented: config validation, outcome rules, graph extraction (`frontends`), canonical lowering
-(`canonical`), graph matching (`matching`), the floating-point error model (`fpmodel`), FPRev
-order revelation (`fprev`), abstract interpretation of matched units (`absint`), the
-certifier driver (`certifier`), and the bitwise reconstruction frontend (`reconstruction`,
-`lowering`, `primitives`).
-NOT implemented: an independent certificate checker, baseline adapters, and experiment runners.
+Architecture:
+- `dlclv.frontend`: unified frontend package extracting computational graphs (`extract_graph`)
+  and explicit arithmetic computational trees (`extract_tree`, `reconstruct`) from PyTorch,
+  TVM Relax/TIR, Triton/TileLang DSL kernels, ONNX/ORT, and TorchInductor.
+- `dlclv.canonical` / `dlclv.matching`: canonical operator lowering and cross-program unit matching.
+- `dlclv.fpmodel` / `dlclv.fprev`: floating-point rounding models and FPRev accumulation-order probes.
+- `dlclv.absint` / `dlclv.backsub` / `dlclv.certifier`: sound abstract interpretation, differential
+  back-substitution (CROWN + ReluDiff/NeuroDiff + certified L2 spectral norms), and certifier driver.
 """
-__version__ = "0.0.3"
+__version__ = "0.1.0"
 
 
 def __getattr__(name):
@@ -15,4 +17,7 @@ def __getattr__(name):
     if name in ("TensorProgramCertifier", "CertifierConfig", "CertificationResult"):
         from . import certifier
         return getattr(certifier, name)
+    if name in ("ComputationalTree", "extract_tree", "extract_graph", "reconstruct", "visualize"):
+        from . import frontend
+        return getattr(frontend, name)
     raise AttributeError(name)

@@ -52,6 +52,7 @@ from .absint import (CORRECTLY_ROUNDED, DSL_BACKENDS, EXACT_OPS, GELU_LIP, GELU_
                      InconclusiveError, OrderOracle, _MatchState, _base_op, _exceptional,
                      _unsupported_op, _unsupported_path)
 from .outcomes import Inconclusive
+from .zonotope import SymAllocator, Zonotope
 
 KINDS = ("V", "E1", "E2", "D", "R64")
 KV, KE1, KE2, KD, K64 = range(5)
@@ -100,6 +101,300 @@ def _sum_to(x, shape, lead):
     return x.sum_to_size(target).reshape(tuple(lead) + tuple(shape))
 
 
+def _neurodiff_relu_planes(l1, u1, l2, u2, ld, ud):
+    """9-state 3D convex relaxation for z = relu(n') - relu(n) (ReluDiff ICSE'20 + NeuroDiff ASE'20).
+
+    Given n in [l1, u1], n' in [l2, u2], and Delta = n' - n in [ld, ud], returns float64 tensors
+    (lam_u, mu_u, lam_l, mu_l) with lam_u, lam_l in [0, 1] such that
+        lam_l * Delta + mu_l <= relu(n') - relu(n) <= lam_u * Delta + mu_u
+    for all feasible (n, n', Delta).
+    """
+    torch = _torch()
+    fin = (torch.isfinite(l1) & torch.isfinite(u1) &
+           torch.isfinite(l2) & torch.isfinite(u2) &
+           torch.isfinite(ld) & torch.isfinite(ud))
+    z0 = torch.zeros_like(l1)
+    o1 = torch.ones_like(l1)
+    l1 = torch.where(fin, l1, z0)
+    u1 = torch.where(fin, u1, z0)
+    l2 = torch.where(fin, l2, z0)
+    u2 = torch.where(fin, u2, z0)
+    ld = torch.where(fin, ld, z0)
+    ud = torch.where(fin, ud, z0)
+
+    # Coupled interval tightening via n' = n + Delta (only where consistent)
+    l1_n, u1_n = torch.maximum(l1, l2 - ud), torch.minimum(u1, u2 - ld)
+    ok1 = l1_n <= u1_n
+    l1, u1 = torch.where(ok1, l1_n, l1), torch.where(ok1, u1_n, u1)
+
+    l2_n, u2_n = torch.maximum(l2, l1 + ld), torch.minimum(u2, u1 + ud)
+    ok2 = l2_n <= u2_n
+    l2, u2 = torch.where(ok2, l2_n, l2), torch.where(ok2, u2_n, u2)
+
+    ld_n, ud_n = torch.maximum(ld, l2 - u1), torch.minimum(ud, u2 - l1)
+    okd = ld_n <= ud_n
+    ld, ud = torch.where(okd, ld_n, ld), torch.where(okd, ud_n, ud)
+
+    span = (ud - ld).clamp(min=1e-30)
+    dm = 0.5 * (ld + ud)
+
+    # NeuroDiff Lemma 4.1 (upper bound of max(c, d)) and Lemma 4.2 (lower bound of min(c, d))
+    def lemma41(c):
+        lam_c = ((ud - c) / span).clamp(0.0, 1.0)
+        mu_c = c - lam_c * ld
+        lam = torch.where(ld >= c, o1, torch.where(ud <= c, z0, lam_c))
+        mu = torch.where(ld >= c, z0, torch.where(ud <= c, c, mu_c))
+        return lam, mu
+
+    def lemma42(c):
+        lam_c = ((c - ld) / span).clamp(0.0, 1.0)
+        mu_c = c - lam_c * ud
+        lam = torch.where(ud <= c, o1, torch.where(ld >= c, z0, lam_c))
+        mu = torch.where(ud <= c, z0, torch.where(ld >= c, c, mu_c))
+        return lam, mu
+
+    a1, i1 = l1 >= 0.0, u1 <= 0.0
+    a2, i2 = l2 >= 0.0, u2 <= 0.0
+    s1 = (~a1) & (~i1)
+    s2 = (~a2) & (~i2)
+
+    # Default: State 9 (both unstable) combining NeuroDiff Sec. 4.3.1-4.3.2 & ReluDiff App. A.1-A.4
+    u2_pos = u2.clamp(min=0.0)
+    ud_eff = torch.minimum(ud, u2_pos)
+    span_u9 = (ud_eff - ld).clamp(min=1e-30)
+    lam_u9_c = (ud_eff / span_u9).clamp(0.0, 1.0)
+    mu_u9_c = -lam_u9_c * ld
+    lam_u = torch.where(ld >= 0.0, o1, torch.where(ud <= 0.0, z0, lam_u9_c))
+    mu_u = torch.where(ld >= 0.0, z0, torch.where(ud <= 0.0, z0, mu_u9_c))
+    use_u2 = u2_pos < (lam_u * dm + mu_u)
+    lam_u = torch.where(use_u2, z0, lam_u)
+    mu_u = torch.where(use_u2, u2_pos, mu_u)
+
+    u1_pos = u1.clamp(min=0.0)
+    ld_eff = torch.maximum(ld, -u1_pos)
+    span_l9 = (ud - ld_eff).clamp(min=1e-30)
+    lam_l9_c = ((-ld_eff) / span_l9).clamp(0.0, 1.0)
+    mu_l9_c = -lam_l9_c * ud
+    lam_l = torch.where(ud <= 0.0, o1, torch.where(ld >= 0.0, z0, lam_l9_c))
+    mu_l = torch.where(ud <= 0.0, z0, torch.where(ld >= 0.0, z0, mu_l9_c))
+    use_u1 = (-u1_pos) > (lam_l * dm + mu_l)
+    lam_l = torch.where(use_u1, z0, lam_l)
+    mu_l = torch.where(use_u1, -u1_pos, mu_l)
+
+    # State 5: n active (a1), n' unstable (s2) -> Lemma 4.3 / ReluDiff Opt.1
+    m5 = a1 & s2
+    if bool(m5.any()):
+        lu5, mu5 = lemma41(-l1)
+        use_c5 = (-u1) > dm
+        ll5 = torch.where(use_c5, z0, o1)
+        ml5 = torch.where(use_c5, -u1, z0)
+        lam_u = torch.where(m5, lu5, lam_u)
+        mu_u = torch.where(m5, mu5, mu_u)
+        lam_l = torch.where(m5, ll5, lam_l)
+        mu_l = torch.where(m5, ml5, mu_l)
+
+    # State 6: n unstable (s1), n' active (a2) -> Lemma 4.4 / ReluDiff Opt.2
+    m6 = s1 & a2
+    if bool(m6.any()):
+        ll6, ml6 = lemma42(l2)
+        use_c6 = u2 < dm
+        lu6 = torch.where(use_c6, z0, o1)
+        mu6 = torch.where(use_c6, u2, z0)
+        lam_u = torch.where(m6, lu6, lam_u)
+        mu_u = torch.where(m6, mu6, mu_u)
+        lam_l = torch.where(m6, ll6, lam_l)
+        mu_l = torch.where(m6, ml6, mu_l)
+
+    # State 7: n inactive (i1), n' unstable (s2)
+    m7 = i1 & s2
+    if bool(m7.any()):
+        lu7, mu7 = lemma41(-u1)
+        mu7 = mu7 + u1
+        use_d7 = (dm + l1) > 0.0
+        ll7 = torch.where(use_d7, o1, z0)
+        ml7 = torch.where(use_d7, l1, z0)
+        lam_u = torch.where(m7, lu7, lam_u)
+        mu_u = torch.where(m7, mu7, mu_u)
+        lam_l = torch.where(m7, ll7, lam_l)
+        mu_l = torch.where(m7, ml7, mu_l)
+
+    # State 8: n unstable (s1), n' inactive (i2)
+    m8 = s1 & i2
+    if bool(m8.any()):
+        ll8, ml8 = lemma42(u2)
+        ml8 = ml8 - u2
+        use_d8 = (dm - l2) < 0.0
+        lu8 = torch.where(use_d8, o1, z0)
+        mu8 = torch.where(use_d8, -l2, z0)
+        lam_u = torch.where(m8, lu8, lam_u)
+        mu_u = torch.where(m8, mu8, mu_u)
+        lam_l = torch.where(m8, ll8, lam_l)
+        mu_l = torch.where(m8, ml8, mu_l)
+
+    # State 3: n active (a1), n' inactive (i2): z = -n = Delta - n'
+    m3 = a1 & i2
+    if bool(m3.any()):
+        w1_le_w2 = (u1 - l1) <= (u2 - l2)
+        lu3 = torch.where(w1_le_w2, z0, o1)
+        mu3 = torch.where(w1_le_w2, -l1, -l2)
+        ll3 = lu3
+        ml3 = torch.where(w1_le_w2, -u1, -u2)
+        lam_u = torch.where(m3, lu3, lam_u)
+        mu_u = torch.where(m3, mu3, mu_u)
+        lam_l = torch.where(m3, ll3, lam_l)
+        mu_l = torch.where(m3, ml3, mu_l)
+
+    # State 4: n inactive (i1), n' active (a2): z = n' = Delta + n
+    m4 = i1 & a2
+    if bool(m4.any()):
+        w2_le_w1 = (u2 - l2) <= (u1 - l1)
+        lu4 = torch.where(w2_le_w1, z0, o1)
+        mu4 = torch.where(w2_le_w1, u2, u1)
+        ll4 = lu4
+        ml4 = torch.where(w2_le_w1, l2, l1)
+        lam_u = torch.where(m4, lu4, lam_u)
+        mu_u = torch.where(m4, mu4, mu_u)
+        lam_l = torch.where(m4, ll4, lam_l)
+        mu_l = torch.where(m4, ml4, mu_l)
+
+    # State 1: both active (a1 & a2)
+    m1 = a1 & a2
+    lam_u = torch.where(m1, o1, lam_u)
+    mu_u = torch.where(m1, z0, mu_u)
+    lam_l = torch.where(m1, o1, lam_l)
+    mu_l = torch.where(m1, z0, mu_l)
+
+    # State 2: both inactive (i1 & i2)
+    m2 = i1 & i2
+    lam_u = torch.where(m2, z0, lam_u)
+    mu_u = torch.where(m2, z0, mu_u)
+    lam_l = torch.where(m2, z0, lam_l)
+    mu_l = torch.where(m2, z0, mu_l)
+
+    if not bool(fin.all()):
+        inf = torch.full_like(l1, math.inf)
+        lam_u = torch.where(fin, lam_u, z0)
+        mu_u = torch.where(fin, mu_u, inf)
+        lam_l = torch.where(fin, lam_l, z0)
+        mu_l = torch.where(fin, mu_l, -inf)
+
+    return lam_u, mu_u, lam_l, mu_l
+
+
+def _mat_spectral_norm(A):
+    """Sound float64 upper bound on spectral norm sigma_max(A) for real or complex [..., m, n]."""
+    torch = _torch()
+    m, n = A.shape[-2], A.shape[-1]
+    if m == 0 or n == 0:
+        return 0.0
+    G = (A.conj().transpose(-1, -2) @ A) if m >= n else (A @ A.conj().transpose(-1, -2))
+    G = 0.5 * (G + G.conj().transpose(-1, -2))
+    lam_max = float(torch.linalg.eigvalsh(G).amax().item())
+    frob = float(torch.linalg.norm(G, dim=(-2, -1)).amax().item())
+    return math.sqrt(max(0.0, lam_max + 1e-11 * frob)) * (1.0 + 1e-11)
+
+
+def _conv_spectral_norm(W, a):
+    """Sound float64 upper bound on the L2 operator norm of 1D/2D conv(x, W) via exact
+    polyphase Parseval decomposition + Weyl/Cauchy-Schwarz torus grid Lipschitz margin.
+
+    Valid for arbitrary finite spatial sizes, stride, padding, dilation, and groups.
+    """
+    torch = _torch()
+    W = W.double()
+    nsp = W.dim() - 2
+    if nsp not in (1, 2):
+        return math.inf
+    groups = int(a.get("groups", 1))
+    if groups > 1:
+        Co = W.shape[0]
+        if Co % groups != 0:
+            return math.inf
+        cg = Co // groups
+        a1 = dict(a, groups=1)
+        return max(_conv_spectral_norm(W[g * cg:(g + 1) * cg], a1) for g in range(groups))
+
+    Co, Ci = W.shape[0], W.shape[1]
+    stride = a["stride"]
+    dil = a["dilation"]
+    pads = a["pads"]
+
+    if nsp == 1:
+        kw = W.shape[2]
+        if kw == 1:
+            return _mat_spectral_norm(W[:, :, 0])
+        sW, dW, pW = int(stride[0]), int(dil[0]), int(pads[0])
+        rs = [-pW + dW * v for v in range(kw)]
+        qs = [r // sW for r in rs]
+        qmin = min(qs)
+        Tv = max(qs) - qmin + 1
+        K = torch.zeros((Co, sW * Ci, Tv), dtype=torch.float64, device=W.device)
+        for v in range(kw):
+            beta = rs[v] % sW
+            tv = qs[v] - qmin
+            K[:, beta * Ci:(beta + 1) * Ci, tv] += W[:, :, v]
+        M = 32 if max(Co, sW * Ci) <= 128 else max(16, 2 * Tv)
+        H = torch.fft.rfft(K, n=M, dim=-1).permute(2, 0, 1)
+        s_grid = _mat_spectral_norm(H)
+        v0 = (Tv - 1) / 2.0
+        lp2 = 0.0
+        for beta in range(sW):
+            lb = 0.0
+            Kb = K[:, beta * Ci:(beta + 1) * Ci, :]
+            for tv in range(Tv):
+                dist = abs(tv - v0)
+                if dist == 0.0:
+                    continue
+                tmat = Kb[:, :, tv]
+                if bool((tmat != 0).any()):
+                    lb += _mat_spectral_norm(tmat) * dist * (math.pi / M)
+            lp2 += lb * lb
+        return (s_grid + math.sqrt(lp2)) * (1.0 + 1e-11)
+
+    # 2D convolution
+    kh, kw = W.shape[2], W.shape[3]
+    if kh == 1 and kw == 1:
+        return _mat_spectral_norm(W[:, :, 0, 0])
+    sH, sW = int(stride[0]), int(stride[1])
+    dH, dW = int(dil[0]), int(dil[1])
+    pH, pW = int(pads[0]), int(pads[1])
+    rs = [-pH + dH * u for u in range(kh)]
+    cs = [-pW + dW * v for v in range(kw)]
+    qus = [r // sH for r in rs]
+    qvs = [c // sW for c in cs]
+    qu_min, qv_min = min(qus), min(qvs)
+    Tu = max(qus) - qu_min + 1
+    Tv = max(qvs) - qv_min + 1
+    P = sH * sW
+    K = torch.zeros((Co, P * Ci, Tu, Tv), dtype=torch.float64, device=W.device)
+    for u in range(kh):
+        alpha = rs[u] % sH
+        tu = qus[u] - qu_min
+        for v in range(kw):
+            beta = cs[v] % sW
+            tv = qvs[v] - qv_min
+            p_idx = alpha * sW + beta
+            K[:, p_idx * Ci:(p_idx + 1) * Ci, tu, tv] += W[:, :, u, v]
+    M = 32 if max(Co, P * Ci) <= 128 else (24 if max(Co, P * Ci) <= 256 else max(16, 2 * max(Tu, Tv)))
+    H = torch.fft.rfft2(K, s=(M, M), dim=(-2, -1)).permute(2, 3, 0, 1)
+    s_grid = _mat_spectral_norm(H)
+    u0, v0 = (Tu - 1) / 2.0, (Tv - 1) / 2.0
+    lp2 = 0.0
+    for p_idx in range(P):
+        lp = 0.0
+        Kp = K[:, p_idx * Ci:(p_idx + 1) * Ci, :, :]
+        for tu in range(Tu):
+            for tv in range(Tv):
+                dist = abs(tu - u0) + abs(tv - v0)
+                if dist == 0.0:
+                    continue
+                tmat = Kp[:, :, tu, tv]
+                if bool((tmat != 0).any()):
+                    lp += _mat_spectral_norm(tmat) * dist * (math.pi / M)
+        lp2 += lp * lp
+    return (s_grid + math.sqrt(lp2)) * (1.0 + 1e-11)
+
+
 # --------------------------------------------------------------------------------------------
 # The analyzer
 # --------------------------------------------------------------------------------------------
@@ -132,6 +427,17 @@ class BacksubAnalyzer:
         self.bnd: Dict[str, object] = {}
         self.inj: Dict[str, object] = {}
         self.ibnd: Dict[str, object] = {}       # forward bounds of unit-internal values
+        self.arng: Dict[int, Dict[str, tuple]] = {KE1: {}, KE2: {}, KD: {}}
+        self.l2: Dict[str, object] = {}         # certified per-tensor L2 norm bounds [5]
+        self.z_max = 0 if self.prob else int(getattr(config, "zonotope_generators", 256) or 0)
+        self.z_promote = max(16, self.z_max // 4) if self.z_max > 0 else 0
+        self._zalloc = SymAllocator()
+        self.zv: Dict[str, Zonotope] = {}       # value zonotope enclosing F(x)
+        self.zd: Dict[int, Dict[str, Zonotope]] = {KE1: {}, KE2: {}, KD: {}}
+        self._spec_cache: Dict[tuple, float] = {}
+        self._conv_src: Dict[str, tuple] = {}   # conv output -> (in_vid, W_id, attrs, inj_l2)
+        self._lin_src: Dict[str, tuple] = {}    # linear/conv(+bn) out -> (in_vid, kind, W, attrs, inj_l2)
+        self._relu_src: Dict[str, tuple] = {}   # relu(lin) out -> same tuple for W2 D^-1 relu(D W1)
         self._jcache: Dict[str, dict] = {}
         self._res: Dict[str, object] = {}
         import collections
@@ -179,9 +485,24 @@ class BacksubAnalyzer:
                 "(Higham & Mary 2019 model); all bounds hold jointly with probability >= "
                 f"1 - {self.lam:g} (kappa = {self.kappa:.2f} over {nstat} statements)")
         out_vals = {b.value_1 for b, _ in self.m.output_pairs}
+        last_unit_use: Dict[str, int] = {}
+        for u_idx, u in enumerate(self.m.units):
+            for b in u.inputs:
+                last_unit_use[b.value_1] = u_idx
+            for nid in u.canonical_nodes_1:
+                for iv in self.k.nodes[nid].inputs:
+                    if iv is not None:
+                        last_unit_use[iv] = u_idx
         with torch.no_grad():
-            for u in self.m.units:
+            for u_idx, u in enumerate(self.m.units):
                 self._unit(u, out_vals)
+                if self.z_max > 0:
+                    dead = [v for v in list(self.zv.keys())
+                            if v not in out_vals and last_unit_use.get(v, -1) <= u_idx]
+                    for v in dead:
+                        self.zv.pop(v, None)
+                        for kk in (KE1, KE2, KD):
+                            self.zd[kk].pop(v, None)
         triples = []
         for b, _ in self.m.output_pairs:
             v = b.value_1
@@ -226,6 +547,11 @@ class BacksubAnalyzer:
                 self.c0[b.value_1] = c
                 self.bnd[b.value_1] = B
                 self.rng[b.value_1] = (lo, hi)
+                if self.z_max > 0:
+                    self.zv[b.value_1] = Zonotope.from_box_seeded(lo, hi, self._zalloc, self.z_max)
+                    z0 = Zonotope.constant(torch.zeros_like(c))
+                    for kk in (KE1, KE2, KD):
+                        self.zd[kk][b.value_1] = z0
             else:
                 if not torch.equal(lo, hi):
                     # integer inputs over a range: only usable through gather (as a source)
@@ -272,21 +598,356 @@ class BacksubAnalyzer:
             else:
                 raise _unsupported_op(f"value {vid} was never computed")
 
-    def prog_range(self, vid):
-        """Range enclosing the exact value and both programs' values (per element)."""
-        B = self.bnd.get(vid)
+    def _arng_of(self, vid, kind):
+        """Signed asymmetric interval (lo, hi) enclosing the error/difference channel `kind`
+        (KE1: P1 - F, KE2: P2 - F, KD: P2 - P1), intersected with [-B[kind], +B[kind]]."""
+        torch = _torch()
+        B = self._bounds_of(vid)
+        if B is None:
+            c = self.c0.get(vid)
+            if c is not None:
+                z = torch.zeros_like(c, dtype=torch.float64)
+                return z, z
+            return None
+        bk = B[kind]
+        ar = self.arng[kind].get(vid)
+        if ar is None:
+            return -bk, bk
+        lo = torch.maximum(ar[0], -bk)
+        hi = torch.minimum(ar[1], bk)
+        bad = lo > hi
+        if bool(bad.any()):
+            lo = torch.where(bad, -bk, lo)
+            hi = torch.where(bad, bk, hi)
+        return lo, hi
+
+    def exact_range(self, vid):
+        """Range enclosing the exact real value F(x) over the input domain (decoupled from E1, E2)."""
+        torch = _torch()
+        B = self._bounds_of(vid)
         if B is None:
             return self.rng[vid]
         c = self.c0[vid]
-        e = B[KE1].maximum(B[KE2])
-        s = B[KV] + B[K64] + e
+        s = B[KV] + B[K64]
         lo, hi = c - s, c + s
         r = self.rng.get(vid)
-        if r is not None and vid in self.unit_of:
-            # interval range of the exact function, widened by the program errors
-            lo = lo.maximum(r[0] - e - B[K64])
-            hi = hi.minimum(r[1] + e + B[K64])
+        if r is not None and (vid in self.unit_of or vid in self.ibnd):
+            lo_n = lo.maximum(r[0] - B[K64])
+            hi_n = hi.minimum(r[1] + B[K64])
+            ok = lo_n <= hi_n
+            lo = torch.where(ok, lo_n, lo)
+            hi = torch.where(ok, hi_n, hi)
         return lo, hi
+
+    def _only_side_range_any(self, vid, j):
+        """Range enclosing program j's value P_j(x) alone (using asymmetric error interval)."""
+        B = self._bounds_of(vid)
+        if B is None:
+            return self.rng[vid]
+        k_err = KE1 if j == 1 else KE2
+        fl, fh = self.exact_range(vid)
+        elo, ehi = self._arng_of(vid, k_err)
+        return fl + elo, fh + ehi
+
+    def side_range(self, vid, j):
+        """Range enclosing both program j's value P_j(x) and F(x) (decoupled from the other side)."""
+        B = self._bounds_of(vid)
+        if B is None:
+            return self.rng[vid]
+        k_err = KE1 if j == 1 else KE2
+        fl, fh = self.exact_range(vid)
+        elo, ehi = self._arng_of(vid, k_err)
+        return fl + elo.clamp(max=0.0), fh + ehi.clamp(min=0.0)
+
+    def prog_range(self, vid):
+        """Range enclosing the exact value and both programs' values (per element)."""
+        B = self._bounds_of(vid)
+        if B is None:
+            return self.rng[vid]
+        fl, fh = self.exact_range(vid)
+        e1l, e1h = self._arng_of(vid, KE1)
+        e2l, e2h = self._arng_of(vid, KE2)
+        lo_e = e1l.minimum(e2l).clamp(max=0.0)
+        hi_e = e1h.maximum(e2h).clamp(min=0.0)
+        return fl + lo_e, fh + hi_e
+
+    def _exact_range_any(self, vid):
+        if self._bounds_of(vid) is not None:
+            return self.exact_range(vid)
+        return self.rng[vid]
+
+    def _side_range_any(self, vid, j):
+        if self._bounds_of(vid) is not None:
+            return self.side_range(vid, j)
+        return self.rng[vid]
+
+    def _relu_pair_ranges(self, inp, kind):
+        """Return (l1, u1, l2, u2) for (n, n') where Delta = n' - n corresponds to `kind`."""
+        if kind == KE1:
+            l1, u1 = self._exact_range_any(inp)
+            l2, u2 = self._only_side_range_any(inp, 1)
+        elif kind == KE2:
+            l1, u1 = self._exact_range_any(inp)
+            l2, u2 = self._only_side_range_any(inp, 2)
+        else:
+            l1, u1 = self._only_side_range_any(inp, 1)
+            l2, u2 = self._only_side_range_any(inp, 2)
+        return l1, u1, l2, u2
+
+    def _l2_of(self, vid):
+        """Certified per-tensor L2 norm bound [5] (float64) for `vid`."""
+        torch = _torch()
+        v = self.l2.get(vid)
+        if v is not None:
+            return v
+        B = self._bounds_of(vid)
+        if B is None:
+            return torch.zeros(5, dtype=torch.float64, device=self.dev)
+        return B.reshape(5, -1).norm(dim=1) * (1.0 + 1e-12)
+
+    def _cap_by_l2(self, B, l2_vec):
+        """Cap elementwise bounds B [5, *shape] using ||e||_inf <= ||e||_2."""
+        torch = _torch()
+        cap = l2_vec.reshape((5,) + (1,) * (B.dim() - 1))
+        B = torch.minimum(B, cap)
+        B[KD] = torch.minimum(B[KD], B[KE1] + B[KE2])
+        return B
+
+    def _l2_node(self, k, n, fb_o, cvals, fl2):
+        """Certified L2 norm propagation [5] through one canonical node `n`."""
+        torch = _torch()
+        op, a = n.op, n.attrs
+        o = n.outputs[0]
+        out_shape = tuple(k.values[o].shape)
+        out_numel = int(np.prod(out_shape)) if out_shape else 1
+        elem_l2 = fb_o.reshape(5, -1).norm(dim=1) * (1.0 + 1e-12)
+        l2_op = None
+
+        def get_l2(vid):
+            if vid in fl2:
+                return fl2[vid]
+            return self._l2_of(vid)
+
+        if op in ("relu", "neg", "abs", "reshape", "permute", "cast", "slice", "pad"):
+            i0 = n.inputs[0]
+            if i0 is not None and k.values[i0].kind != "const":
+                l2_op = get_l2(i0)
+                if op == "relu" and i0 in self._lin_src:
+                    self._relu_src[o] = self._lin_src[i0]
+            else:
+                l2_op = torch.zeros(5, dtype=torch.float64, device=self.dev)
+        elif op == "broadcast_to":
+            i0 = n.inputs[0]
+            if i0 is not None and k.values[i0].kind != "const":
+                in_numel = int(np.prod(k.values[i0].shape) or 1)
+                l2_op = get_l2(i0) * math.sqrt(out_numel / max(in_numel, 1))
+            else:
+                l2_op = torch.zeros(5, dtype=torch.float64, device=self.dev)
+        elif op == "concat":
+            sq = torch.zeros(5, dtype=torch.float64, device=self.dev)
+            for i in n.inputs:
+                if i is not None and k.values[i].kind != "const":
+                    li = get_l2(i)
+                    sq = sq + li * li
+            l2_op = torch.sqrt(sq) * (1.0 + 1e-12)
+        elif op in ("add", "sub"):
+            tot = torch.zeros(5, dtype=torch.float64, device=self.dev)
+            non_const = []
+            for i in n.inputs:
+                if i is not None and np.dtype(k.values[i].dtype).kind == "f":
+                    in_numel = int(np.prod(k.values[i].shape) or 1)
+                    tot = tot + get_l2(i) * math.sqrt(out_numel / max(in_numel, 1))
+                    if k.values[i].kind != "const":
+                        non_const.append(i)
+            l2_op = tot * (1.0 + 1e-12)
+            # Propagate conv/linear source metadata through constant bias add
+            if op == "add" and len(non_const) == 1:
+                if non_const[0] in self._conv_src:
+                    self._conv_src[o] = self._conv_src[non_const[0]]
+                if non_const[0] in self._lin_src:
+                    self._lin_src[o] = self._lin_src[non_const[0]]
+        elif op == "mul":
+            non_const = [i for i in n.inputs if i is not None and k.values[i].kind != "const"]
+            if len(non_const) == 1:
+                x_id = non_const[0]
+                scale = 1.0
+                for i in n.inputs:
+                    if i is not None and i != x_id:
+                        scale *= float(self.c0[i].double().abs().max().item())
+                in_numel = int(np.prod(k.values[x_id].shape) or 1)
+                l2_op = get_l2(x_id) * scale * math.sqrt(out_numel / max(in_numel, 1))
+        elif op == "matmul":
+            i0, i1 = n.inputs[0], n.inputs[1]
+            c0_is = k.values[i0].kind == "const"
+            c1_is = k.values[i1].kind == "const"
+            if c1_is and not c0_is:
+                W = self.c0[i1].double()
+                key = ("mm", i1)
+                sig = self._spec_cache.get(key)
+                if sig is None:
+                    if W.dim() == 1:
+                        sig = float(W.norm().item()) * (1.0 + 1e-11)
+                    else:
+                        sig = _mat_spectral_norm(W)
+                    self._spec_cache[key] = sig
+                s0 = tuple(k.values[i0].shape)
+                s_in = int(np.prod(s0[:-1]) or 1) if len(s0) >= 2 else 1
+                s_out = int(np.prod(out_shape[:-1]) or 1) if len(out_shape) >= 2 else 1
+                bf = math.sqrt(max(1, s_out // max(s_in, 1))) if s_out > s_in else 1.0
+                l2_op = get_l2(i0) * sig * bf
+                # Positive diagonal ReLU-commuting block scaling: W2 D^-1 relu(D W1)
+                rsrc = self._relu_src.get(i0)
+                if rsrc is not None and rsrc[1] == "mm" and W.dim() == 2 and bf == 1.0:
+                    x0, _, W1, _, rho1 = rsrc
+                    if W1.dim() == 2 and W1.shape[1] == W.shape[0]:
+                        bkey = ("mm_relu_mm", n.id, x0)
+                        bval = self._spec_cache.get(bkey)
+                        if bval is None:
+                            r1 = W1.norm(dim=0).clamp(min=1e-6)
+                            r2 = W.norm(dim=1).clamp(min=1e-6)
+                            best_pair = None
+                            for p_exp in (0.5, 0.75):
+                                d = (r2 / r1).pow(p_exp).clamp(1e-4, 1e4)
+                                s1 = _mat_spectral_norm(W1 * d.unsqueeze(0))
+                                s2 = _mat_spectral_norm(W / d.unsqueeze(1))
+                                dmax = float(d.max().item())
+                                cand = (s1 * s2, s2 * dmax)
+                                if best_pair is None or cand[0] < best_pair[0]:
+                                    best_pair = cand
+                            bval = best_pair
+                            self._spec_cache[bkey] = bval
+                        l2_blk = get_l2(x0) * bval[0] + rho1 * bval[1]
+                        l2_op = torch.minimum(l2_op, l2_blk)
+                if W.dim() == 2 and bf == 1.0:
+                    self._lin_src[o] = (i0, "mm", W, None,
+                                        torch.zeros(5, dtype=torch.float64, device=self.dev))
+            elif c0_is and not c1_is:
+                key = ("mm", i0)
+                sig = self._spec_cache.get(key)
+                if sig is None:
+                    W = self.c0[i0].double()
+                    if W.dim() == 1:
+                        sig = float(W.norm().item()) * (1.0 + 1e-11)
+                    else:
+                        sig = _mat_spectral_norm(W)
+                    self._spec_cache[key] = sig
+                l2_op = get_l2(i1) * sig
+        elif op == "conv":
+            i0, i1 = n.inputs[0], n.inputs[1]
+            if k.values[i1].kind == "const":
+                W = self.c0[i1].double()
+                key = ("conv", i1, tuple(a["stride"]), tuple(a["pads"]),
+                       tuple(a["dilation"]), int(a.get("groups", 1)))
+                sig = self._spec_cache.get(key)
+                if sig is None:
+                    sig = _conv_spectral_norm(W, a)
+                    self._spec_cache[key] = sig
+                if math.isfinite(sig):
+                    l2_op = get_l2(i0) * sig
+                # Positive diagonal ReLU-commuting block scaling for conv -> relu -> conv
+                rsrc = self._relu_src.get(i0)
+                if rsrc is not None and rsrc[1] == "conv" and int(a.get("groups", 1)) == 1:
+                    x0, _, W1, a1, rho1 = rsrc
+                    if W1.dim() == W.dim() and int(a1.get("groups", 1)) == 1 \
+                            and W1.shape[0] == W.shape[1]:
+                        bkey = ("conv_relu_conv", n.id, x0)
+                        bval = self._spec_cache.get(bkey)
+                        if bval is None:
+                            C = W1.shape[0]
+                            r1 = W1.reshape(C, -1).norm(dim=1).clamp(min=1e-6)
+                            r2 = W.transpose(0, 1).reshape(C, -1).norm(dim=1).clamp(min=1e-6)
+                            d = (r2 / r1).sqrt().clamp(1e-4, 1e4)
+                            sh1 = (C,) + (1,) * (W1.dim() - 1)
+                            sh2 = (1, C) + (1,) * (W.dim() - 2)
+                            s1 = _conv_spectral_norm(W1 * d.reshape(sh1), a1)
+                            s2 = _conv_spectral_norm(W / d.reshape(sh2), a)
+                            dmax = float(d.max().item())
+                            bval = (s1 * s2, s2 * dmax)
+                            self._spec_cache[bkey] = bval
+                        if math.isfinite(bval[0]):
+                            l2_blk = get_l2(x0) * bval[0] + rho1 * bval[1]
+                            l2_op = l2_blk if l2_op is None else torch.minimum(l2_op, l2_blk)
+                self._conv_src[o] = (i0, i1, a, torch.zeros(5, dtype=torch.float64, device=self.dev))
+                self._lin_src[o] = (i0, "conv", W, a,
+                                    torch.zeros(5, dtype=torch.float64, device=self.dev))
+        elif op == "batch_norm":
+            i0 = n.inputs[0]
+            w, _, _, var = cvals[1:5]
+            s_bn = w.double() / torch.sqrt(var.double() + float(a["eps"]))
+            s_max = float(s_bn.abs().max().item()) * (1.0 + 1e-11)
+            l2_op = get_l2(i0) * s_max
+            # Fold batch_norm into immediately preceding conv if available
+            src = self._conv_src.get(i0)
+            if src is not None:
+                c_in, c_w_id, c_a, c_inj_l2 = src
+                W = self.c0[c_w_id].double()
+                shp_s = (-1,) + (1,) * (W.dim() - 1)
+                W_f = W * s_bn.reshape(shp_s)
+                key = ("conv_bn", c_w_id, n.id)
+                sig_f = self._spec_cache.get(key)
+                if sig_f is None:
+                    sig_f = _conv_spectral_norm(W_f, c_a)
+                    self._spec_cache[key] = sig_f
+                if math.isfinite(sig_f):
+                    l2_folded = get_l2(c_in) * sig_f + c_inj_l2 * s_max
+                    l2_op = torch.minimum(l2_op, l2_folded)
+                # Diagonal ReLU-commuting block scaling on (conv1+bn1) -> relu -> (conv2+bn2)
+                rsrc = self._relu_src.get(c_in)
+                if rsrc is not None and rsrc[1] == "conv" and int(c_a.get("groups", 1)) == 1:
+                    x0, _, W1, a1, rho1 = rsrc
+                    if W1.dim() == W_f.dim() and int(a1.get("groups", 1)) == 1 \
+                            and W1.shape[0] == W_f.shape[1]:
+                        bkey = ("conv_relu_convbn", n.id, x0)
+                        bval = self._spec_cache.get(bkey)
+                        if bval is None:
+                            C = W1.shape[0]
+                            r1 = W1.reshape(C, -1).norm(dim=1).clamp(min=1e-6)
+                            r2 = W_f.transpose(0, 1).reshape(C, -1).norm(dim=1).clamp(min=1e-6)
+                            d = (r2 / r1).sqrt().clamp(1e-4, 1e4)
+                            sh1 = (C,) + (1,) * (W1.dim() - 1)
+                            sh2 = (1, C) + (1,) * (W_f.dim() - 2)
+                            s1 = _conv_spectral_norm(W1 * d.reshape(sh1), a1)
+                            s2 = _conv_spectral_norm(W_f / d.reshape(sh2), c_a)
+                            dmax = float(d.max().item())
+                            bval = (s1 * s2, s2 * dmax)
+                            self._spec_cache[bkey] = bval
+                        if math.isfinite(bval[0]):
+                            l2_blk = get_l2(x0) * bval[0] + rho1 * bval[1] + c_inj_l2 * s_max
+                            l2_op = torch.minimum(l2_op, l2_blk)
+                self._lin_src[o] = (c_in, "conv", W_f, c_a, c_inj_l2 * s_max)
+        elif op == "max_pool":
+            i0 = n.inputs[0]
+            _, k_, st, dil = self._pool_args(a)
+            ov_h = math.ceil(k_[0] / st[0]) if dil[0] == 1 else k_[0]
+            ov_w = math.ceil(k_[1] / st[1]) if dil[1] == 1 else k_[1]
+            l2_op = get_l2(i0) * math.sqrt(ov_h * ov_w)
+        elif op == "avg_pool":
+            i0 = n.inputs[0]
+            p, k_, st, dil = self._pool_args(a)
+            ov_h = math.ceil(k_[0] / st[0]) if dil[0] == 1 else k_[0]
+            ov_w = math.ceil(k_[1] / st[1]) if dil[1] == 1 else k_[1]
+            if (sum(p) == 0 or a.get("count_include_pad", False)) and not a.get("ceil_mode", False):
+                fac = math.sqrt((ov_h * ov_w) / (k_[0] * k_[1]))
+            else:
+                fac = math.sqrt(ov_h * ov_w)
+            l2_op = get_l2(i0) * fac
+        elif op == "reduce_mean":
+            i0 = n.inputs[0]
+            in_numel = int(np.prod(k.values[i0].shape) or 1)
+            M = max(1, in_numel // max(out_numel, 1))
+            l2_op = get_l2(i0) / math.sqrt(M) * (1.0 + 1e-12)
+        elif op == "reduce_sum":
+            i0 = n.inputs[0]
+            in_numel = int(np.prod(k.values[i0].shape) or 1)
+            M = max(1, in_numel // max(out_numel, 1))
+            l2_op = get_l2(i0) * math.sqrt(M) * (1.0 + 1e-12)
+
+        if l2_op is None:
+            l2_op = elem_l2
+        else:
+            l2_op = torch.minimum(l2_op, elem_l2)
+        l2_op[KD] = torch.minimum(l2_op[KD], l2_op[KE1] + l2_op[KE2])
+        return l2_op
 
     # ---- one unit ----
 
@@ -295,14 +956,14 @@ class BacksubAnalyzer:
         k = self.k
         for b in u.inputs:
             self._ensure(b.value_1)
-        # centers and ranges of the exact unit function (internal values: IBP)
+        # centers and ranges of the exact unit function (internal values: IBP on exact ranges)
         for nid in u.canonical_nodes_1:
             n = k.nodes[nid]
             for i in n.inputs:
                 if i is not None:
                     self._ensure(i)
             ins_c = [self.c0[i] if i is not None else None for i in n.inputs]
-            ins_r = [self._range_any(i) if i is not None else None for i in n.inputs]
+            ins_r = [self._exact_range_any(i) if i is not None else None for i in n.inputs]
             c = self.eval64(k, n, ins_c)
             self.c0[n.outputs[0]] = c
             self.rng[n.outputs[0]] = self.ibp(k, n, ins_r, ins_c, c)
@@ -316,7 +977,37 @@ class BacksubAnalyzer:
             self.inj[b.value_1] = inj[b.value_1]
         # forward bounds through the unit
         fwd = self._forward_unit(u, inj)
+        # For fused multi-op units (e.g. conv+bias+relu, add+relu), tighten unit-internal
+        # pre-ReLU tensors on unstable rows before forming the ReLU relaxation.
+        for nid in u.canonical_nodes_1:
+            n = k.nodes[nid]
+            if n.op != "relu":
+                continue
+            inp = n.inputs[0]
+            if inp is None or inp not in self.ibnd or inp in self.bnd or self.cut.get(inp) \
+                    or k.values[inp].kind == "const":
+                continue
+            lo_p, hi_p = self._range_any(inp)
+            uns = ((lo_p < 0) & (hi_p > 0)).reshape(-1).nonzero().reshape(-1)
+            if uns.numel() > 0:
+                B_inp = self._tighten_rows(inp, self.ibnd[inp], uns,
+                                           window=(self.window or None), cur_unit=u)
+                if inp in self.l2:
+                    B_inp = self._cap_by_l2(B_inp, self.l2[inp])
+                    self.l2[inp] = torch.minimum(
+                        self.l2[inp], B_inp.reshape(5, -1).norm(dim=1) * (1.0 + 1e-12)
+                    )
+                    self.l2[inp][KD] = torch.minimum(self.l2[inp][KD],
+                                                     self.l2[inp][KE1] + self.l2[inp][KE2])
+                self.ibnd[inp] = B_inp
+                self._jcache.pop(nid, None)
+                self._res.pop(nid, None)
         mixing = any(k.nodes[n].op in MIXING for n in u.canonical_nodes_1)
+        merge = any(
+            k.nodes[n].op in ("add", "sub") and
+            sum(i is not None and not k.is_const(i) for i in k.nodes[n].inputs) >= 2
+            for n in u.canonical_nodes_1
+        )
         rep = {"unit": u.id, "ops_1": list(u.ops_1), "ops_2": list(u.ops_2), "outputs": []}
         for b in u.outputs:
             v = b.value_1
@@ -324,12 +1015,35 @@ class BacksubAnalyzer:
                 self.bnd[v] = None
                 continue
             B = fwd[v]
+            if v in self.l2:
+                B = self._cap_by_l2(B, self.l2[v])
+            else:
+                B[KD] = torch.minimum(B[KD], B[KE1] + B[KE2])
             self.bnd[v] = B
             if self.cut.get(v):
                 continue
-            if mixing or v in out_vals:
+            if mixing or merge or v in out_vals:
                 B = self._tighten(v, B, final=v in out_vals)
+                if v in self.l2:
+                    B = self._cap_by_l2(B, self.l2[v])
+                    self.l2[v] = torch.minimum(
+                        self.l2[v], B.reshape(5, -1).norm(dim=1) * (1.0 + 1e-12)
+                    )
+                    self.l2[v][KD] = torch.minimum(self.l2[v][KD],
+                                                   self.l2[v][KE1] + self.l2[v][KE2])
+                else:
+                    B[KD] = torch.minimum(B[KD], B[KE1] + B[KE2])
                 self.bnd[v] = B
+                if self.z_max > 0:
+                    if v in self.zv:
+                        fl, fh = self.exact_range(v)
+                        self.zv[v] = self.zv[v].clamp_by_interval(fl, fh, trigger_ratio=1.5)
+                    for kk in (KE1, KE2, KD):
+                        if kk == KE1 and self.exact_ref:
+                            continue
+                        if v in self.zd[kk]:
+                            alo, ahi = self._arng_of(v, kk)
+                            self.zd[kk][v] = self.zd[kk][v].clamp_by_interval(alo, ahi, trigger_ratio=1.5)
             c = self.c0[v].double()
             rep["outputs"].append({"value": v, "D": float(B[KD].max()),
                                    "E1": float(B[KE1].max()), "E2": float(B[KE2].max()),
@@ -339,9 +1053,9 @@ class BacksubAnalyzer:
         self.reports.append(rep)
 
     def _range_any(self, vid):
-        """Range of the exact value and both programs' values: from the bounds where a value
-        has them (inputs, constants, unit outputs), else its interval (unit internals)."""
-        if self.bnd.get(vid) is not None:
+        """Range of the exact value and both programs' values: uses bounds whenever available
+        (inputs, constants, unit outputs, and unit internals), else its interval."""
+        if self._bounds_of(vid) is not None:
             return self.prog_range(vid)
         return self.rng[vid]
 
@@ -351,12 +1065,537 @@ class BacksubAnalyzer:
 
     # ---- forward rule (cheap, |J| forward) ----
 
+    def _fwd_arng(self, k, n, fb_o, cvals):
+        """Forward-propagate asymmetric signed difference intervals `self.arng` for exact
+        elementwise/structural ops and ReLU (ReluDiff Opt.1-3 + NeuroDiff 9-state planes)."""
+        torch = _torch()
+        op, a = n.op, n.attrs
+        o = n.outputs[0]
+        out_shape = tuple(k.values[o].shape)
+        if op == "relu":
+            inp = n.inputs[0]
+            if inp is None or k.values[inp].kind == "const":
+                return
+            for kind in (KE1, KE2, KD):
+                l1, u1, l2, u2 = self._relu_pair_ranges(inp, kind)
+                ld, ud = self._arng_of(inp, kind)
+                lam_u, mu_u, lam_l, mu_l = _neurodiff_relu_planes(l1, u1, l2, u2, ld, ud)
+                # Since lam_u, lam_l >= 0, extrema over [ld, ud] occur at ud and ld respectively
+                zlo = torch.maximum(torch.relu(l2) - torch.relu(u1), lam_l * ld + mu_l)
+                zhi = torch.minimum(torch.relu(u2) - torch.relu(l1), lam_u * ud + mu_u)
+                bk = fb_o[kind]
+                zlo = torch.maximum(zlo, -bk)
+                zhi = torch.minimum(zhi, bk)
+                bad = zlo > zhi
+                if bool(bad.any()):
+                    zlo = torch.where(bad, -bk, zlo)
+                    zhi = torch.where(bad, bk, zhi)
+                self.arng[kind][o] = (zlo, zhi)
+                fb_o[kind] = torch.minimum(bk, torch.maximum(zlo.abs(), zhi.abs()))
+            fb_o[KD] = torch.minimum(fb_o[KD], fb_o[KE1] + fb_o[KE2])
+            return
+        if op in ("reshape", "permute", "broadcast_to", "slice", "cast", "pad", "neg",
+                  "add", "sub", "batch_norm"):
+            has_any = any(
+                i is not None and any(i in self.arng[kk] for kk in (KE1, KE2, KD))
+                for i in n.inputs
+            )
+            if not has_any:
+                return
+            for kind in (KE1, KE2, KD):
+                if op in ("reshape", "permute", "broadcast_to", "slice", "cast"):
+                    i0 = n.inputs[0]
+                    if i0 is None or i0 not in self.arng[kind]:
+                        continue
+                    lo, hi = self._arng_of(i0, kind)
+                    fn = lambda t: self.eval64(k, n, [t] + [None] * (len(n.inputs) - 1))  # noqa: E731
+                    zlo, zhi = fn(lo), fn(hi)
+                elif op == "pad":
+                    i0 = n.inputs[0]
+                    if i0 is None or i0 not in self.arng[kind]:
+                        continue
+                    lo, hi = self._arng_of(i0, kind)
+                    zlo = self._pad(lo, a["pads"], 0.0)
+                    zhi = self._pad(hi, a["pads"], 0.0)
+                elif op == "neg":
+                    i0 = n.inputs[0]
+                    if i0 is None or i0 not in self.arng[kind]:
+                        continue
+                    lo, hi = self._arng_of(i0, kind)
+                    zlo, zhi = -hi, -lo
+                elif op == "add":
+                    zlo = torch.zeros(out_shape, dtype=torch.float64, device=self.dev)
+                    zhi = torch.zeros(out_shape, dtype=torch.float64, device=self.dev)
+                    for i in n.inputs:
+                        if i is None:
+                            continue
+                        ar = self._arng_of(i, kind)
+                        if ar is not None:
+                            zlo = zlo + ar[0].expand(out_shape)
+                            zhi = zhi + ar[1].expand(out_shape)
+                elif op == "sub":
+                    ar0 = self._arng_of(n.inputs[0], kind) if n.inputs[0] is not None else None
+                    ar1 = self._arng_of(n.inputs[1], kind) if n.inputs[1] is not None else None
+                    z0 = torch.zeros(out_shape, dtype=torch.float64, device=self.dev)
+                    l0, h0 = (ar0[0].expand(out_shape), ar0[1].expand(out_shape)) if ar0 else (z0, z0)
+                    l1_, h1_ = (ar1[0].expand(out_shape), ar1[1].expand(out_shape)) if ar1 else (z0, z0)
+                    zlo, zhi = l0 - h1_, h0 - l1_
+                elif op == "batch_norm":
+                    i0 = n.inputs[0]
+                    if i0 is None or i0 not in self.arng[kind]:
+                        continue
+                    lo, hi = self._arng_of(i0, kind)
+                    w, _, _, var = cvals[1:5]
+                    shp = (1, -1) + (1,) * (lo.dim() - 2)
+                    s = (w / torch.sqrt(var + a["eps"])).reshape(shp)
+                    zlo = torch.where(s >= 0, s * lo, s * hi)
+                    zhi = torch.where(s >= 0, s * hi, s * lo)
+                else:
+                    continue
+                bk = fb_o[kind]
+                zlo = torch.maximum(zlo, -bk)
+                zhi = torch.minimum(zhi, bk)
+                bad = zlo > zhi
+                if bool(bad.any()):
+                    zlo = torch.where(bad, -bk, zlo)
+                    zhi = torch.where(bad, bk, zhi)
+                self.arng[kind][o] = (zlo, zhi)
+
+    def _get_zv(self, k, vid) -> Zonotope:
+        """Return value zonotope `Z_V` for `vid`, creating a sound constant/box fallback if absent."""
+        if vid in self.zv:
+            return self.zv[vid]
+        if k.values[vid].kind == "const":
+            return Zonotope.constant(self.c0[vid])
+        lo, hi = self._exact_range_any(vid)
+        return Zonotope.from_interval(lo, hi)
+
+    def _get_zd(self, k, vid, kk: int) -> Zonotope:
+        """Return differential zonotope `Z_k` (KE1/KE2/KD) for `vid`, with sound fallback."""
+        torch = _torch()
+        if vid in self.zd[kk]:
+            return self.zd[kk][vid]
+        if k.values[vid].kind == "const":
+            return Zonotope.constant(torch.zeros_like(self.c0[vid], dtype=torch.float64))
+        ar = self._arng_of(vid, kk)
+        if ar is not None:
+            return Zonotope.from_interval(ar[0], ar[1])
+        return Zonotope.constant(torch.zeros_like(self.c0[vid], dtype=torch.float64))
+
+    def _zono_linear_structural(self, z: Zonotope, op: str, a: dict, pad_val: float = 0.0) -> Zonotope:
+        """Vectorized structural transfer for `reshape`, `permute`, `broadcast_to`, `slice`, `cast`, `pad`."""
+        torch = _torch()
+        if op == "cast":
+            return z
+        if op == "reshape":
+            shp = tuple(a["shape"])
+            G_new = z.G.reshape((z.n_gens,) + shp) if (z.G is not None and z.n_gens > 0) else None
+            return Zonotope(z.c.reshape(shp), G_new, z.sym_ids, z.r.reshape(shp))
+        if op == "permute":
+            perm = tuple(a["perm"])
+            G_new = z.G.permute(0, *(d + 1 for d in perm)) if (z.G is not None and z.n_gens > 0) else None
+            return Zonotope(z.c.permute(*perm), G_new, z.sym_ids, z.r.permute(*perm))
+        if op == "broadcast_to":
+            return z.expand_to(tuple(a["shape"]))
+        if op == "slice":
+            idx = [slice(None)] * z.c.dim()
+            for axis, s, e, st in a["spec"]:
+                idx[axis] = slice(s, e, st)
+            c_new = z.c[tuple(idx)]
+            r_new = z.r[tuple(idx)]
+            G_new = z.G[(slice(None),) + tuple(idx)] if (z.G is not None and z.n_gens > 0) else None
+            return Zonotope(c_new, G_new, z.sym_ids, r_new)
+        if op == "pad":
+            F = torch.nn.functional
+            r = z.c.dim()
+            pads = a["pads"]
+            b, e = pads[:r], pads[r:]
+            pp = []
+            for d in reversed(range(r)):
+                pp += [b[d], e[d]]
+            c_new = F.pad(z.c, pp, value=pad_val)
+            r_new = F.pad(z.r, pp, value=0.0)
+            G_new = F.pad(z.G, pp, value=0.0) if (z.G is not None and z.n_gens > 0) else None
+            return Zonotope(c_new, G_new, z.sym_ids, r_new)
+        raise ValueError(op)
+
+    def _zono_max_pool(self, z: Zonotope, lo_in, hi_in, lo_fb, hi_fb, a: dict) -> Zonotope:
+        """Exact generator propagation through `max_pool2d` on provably dominated windows,
+        with sound interval fallback on ambiguous windows."""
+        torch = _torch()
+        F = torch.nn.functional
+        if z.c.dim() != 4 or a.get("ceil_mode", False):
+            return Zonotope.from_interval(lo_fb, hi_fb)
+        p, k_, st, dil = self._pool_args(a)
+        N, C, H, W = z.c.shape
+        Ho, Wo = lo_fb.shape[-2], lo_fb.shape[-1]
+        kw_tot = k_[0] * k_[1]
+        lo_p = F.pad(lo_in.double(), p, value=-math.inf)
+        hi_p = F.pad(hi_in.double(), p, value=-math.inf)
+        l_win = F.unfold(lo_p, k_, dilation=dil, stride=st).reshape(N, C, kw_tot, Ho, Wo)
+        u_win = F.unfold(hi_p, k_, dilation=dil, stride=st).reshape(N, C, kw_tot, Ho, Wo)
+        if kw_tot == 1:
+            best = torch.zeros((N, C, 1, Ho, Wo), dtype=torch.long, device=self.dev)
+            dom = torch.ones((N, C, Ho, Wo), dtype=torch.bool, device=self.dev)
+        else:
+            u_top2, u_idx = u_win.topk(2, dim=2)
+            best = u_idx[:, :, 0:1]
+            l_best = l_win.gather(2, best).squeeze(2)
+            dom = l_best >= u_top2[:, :, 1]
+
+        mid_fb = 0.5 * (lo_fb.double() + hi_fb.double())
+        rad_fb = (0.5 * (hi_fb.double() - lo_fb.double())).clamp(min=0.0)
+        if not bool(dom.any()):
+            return Zonotope(mid_fb, None, (), rad_fb)
+
+        c_p = F.pad(z.c, p, value=0.0)
+        r_p = F.pad(z.r, p, value=0.0)
+        c_win = F.unfold(c_p, k_, dilation=dil, stride=st).reshape(N, C, kw_tot, Ho, Wo)
+        r_win = F.unfold(r_p, k_, dilation=dil, stride=st).reshape(N, C, kw_tot, Ho, Wo)
+        c_dom = c_win.gather(2, best).squeeze(2)
+        r_dom = r_win.gather(2, best).squeeze(2)
+        c_new = torch.where(dom, c_dom, mid_fb)
+        r_new = torch.where(dom, r_dom, rad_fb)
+
+        if z.G is not None and z.n_gens > 0:
+            M = z.n_gens
+            Gp = F.pad(z.G.reshape(M * N, C, H, W), p, value=0.0)
+            G_win = F.unfold(Gp, k_, dilation=dil, stride=st).reshape(M, N, C, kw_tot, Ho, Wo)
+            best_g = best.unsqueeze(0).expand(M, N, C, 1, Ho, Wo)
+            G_dom = G_win.gather(3, best_g).squeeze(3)
+            G_new = torch.where(dom.unsqueeze(0), G_dom, torch.zeros_like(G_dom))
+        else:
+            G_new = None
+        return Zonotope(c_new, G_new, z.sym_ids, r_new)
+
+    def _zono_conv(self, z: Zonotope, W, a: dict) -> Zonotope:
+        """Vectorized batched conv over all M generators in one GPU conv kernel call."""
+        W64 = W.double()
+        W_abs = W64.abs()
+        c_new = self._conv(z.c, W64, a)
+        r_new = self._conv(z.r, W_abs, a)
+        if z.G is not None and z.n_gens > 0:
+            M = z.n_gens
+            N = z.c.shape[0]
+            G_flat = z.G.reshape((M * N,) + z.c.shape[1:])
+            G_out = self._conv(G_flat, W64, a)
+            G_new = G_out.reshape((M,) + tuple(c_new.shape))
+            g_mag = G_new.abs().sum(dim=0)
+        else:
+            G_new = None
+            g_mag = 0.0
+        r_new = r_new + 1e-12 * (c_new.abs() + g_mag + r_new)
+        return Zonotope(c_new, G_new, z.sym_ids, r_new)
+
+    def _zono_step_linear_or_basic(self, k, n, z_ins, cvals, is_diff: bool) -> Optional[Zonotope]:
+        """Shared exact linear/structural zonotope transfer for both `Z_V` and `Z_D`."""
+        torch = _torch()
+        F = torch.nn.functional
+        op, a = n.op, n.attrs
+        z0 = z_ins[0] if z_ins else None
+
+        if op in ("reshape", "permute", "broadcast_to", "slice", "cast"):
+            return self._zono_linear_structural(z0, op, a)
+        if op == "pad":
+            pv = 0.0 if is_diff else float(cvals[1].reshape(-1)[0])
+            return self._zono_linear_structural(z0, op, a, pad_val=pv)
+        if op == "neg":
+            return z0.neg()
+        if op == "concat":
+            ax = a["axis"]
+            all_syms = tuple(sorted({s for zi in z_ins for s in zi.sym_ids}))
+            c_new = torch.cat([zi.c for zi in z_ins], dim=ax)
+            r_new = torch.cat([zi.r for zi in z_ins], dim=ax)
+            if all_syms:
+                idx_map = {s: i for i, s in enumerate(all_syms)}
+                M = len(all_syms)
+                g_parts = []
+                for zi in z_ins:
+                    Gi = torch.zeros((M,) + zi.shape, dtype=torch.float64, device=self.dev)
+                    if zi.G is not None and zi.n_gens > 0:
+                        ii = torch.tensor([idx_map[s] for s in zi.sym_ids], dtype=torch.long, device=self.dev)
+                        Gi[ii] = zi.G
+                    g_parts.append(Gi)
+                G_new = torch.cat(g_parts, dim=ax + 1)
+            else:
+                G_new = None
+            return Zonotope(c_new, G_new, all_syms, r_new).reduce(self.z_max)
+        if op == "add":
+            acc = z_ins[0]
+            for zi in z_ins[1:]:
+                acc = Zonotope.add(acc, zi, self.z_max, sign_b=1.0)
+            return acc
+        if op == "sub":
+            return Zonotope.add(z_ins[0], z_ins[1], self.z_max, sign_b=-1.0)
+        if op == "batch_norm":
+            w, b, mean, var = cvals[1:5]
+            shp = (1, -1) + (1,) * (z0.c.dim() - 2)
+            s = (w.double() / torch.sqrt(var.double() + float(a["eps"]))).reshape(shp)
+            out = z0.scale(s)
+            if not is_diff:
+                t = b.double().reshape(shp) - mean.double().reshape(shp) * s
+                out = out.add_const(t)
+            return out
+        if op == "matmul":
+            i0, i1 = n.inputs[0], n.inputs[1]
+            if k.values[i1].kind == "const" and k.values[i0].kind != "const":
+                W = cvals[1].double()
+                return z0.apply_linear_batched(
+                    lambda t: torch.matmul(t, W),
+                    lambda t: torch.matmul(t, W.abs()),
+                )
+            if k.values[i0].kind == "const" and k.values[i1].kind != "const":
+                W = cvals[0].double()
+                return z_ins[1].apply_linear_batched(
+                    lambda t: torch.matmul(W, t),
+                    lambda t: torch.matmul(W.abs(), t),
+                )
+            return None
+        if op == "conv":
+            i0, i1 = n.inputs[0], n.inputs[1]
+            if k.values[i1].kind == "const" and k.values[i0].kind != "const":
+                return self._zono_conv(z0, cvals[1], a)
+            return None
+        if op in ("reduce_sum", "reduce_mean"):
+            axes = a.get("axes") or tuple(range(z0.c.dim()))
+            axes = tuple(ax % z0.c.dim() for ax in axes)
+            keepdim = a.get("keepdim", False)
+            fn = torch.sum if op == "reduce_sum" else torch.mean
+            c_new = fn(z0.c, dim=axes, keepdim=keepdim)
+            r_new = fn(z0.r, dim=axes, keepdim=keepdim)
+            if z0.G is not None and z0.n_gens > 0:
+                g_axes = tuple(ax + 1 for ax in axes)
+                G_new = fn(z0.G, dim=g_axes, keepdim=keepdim)
+                g_mag = G_new.abs().sum(dim=0)
+            else:
+                G_new = None
+                g_mag = 0.0
+            r_new = r_new + 1e-12 * (c_new.abs() + g_mag + r_new)
+            return Zonotope(c_new, G_new, z0.sym_ids, r_new)
+        if op == "avg_pool":
+            p, k_, st, _ = self._pool_args(a)
+            if p[0] != p[1] or p[2] != p[3] or z0.c.dim() != 4:
+                return None
+            pad2 = (p[2], p[0])
+            cm = a.get("ceil_mode", False)
+            cip = a.get("count_include_pad", True)
+            c_new = F.avg_pool2d(z0.c, k_, st, pad2, ceil_mode=cm, count_include_pad=cip)
+            r_new = F.avg_pool2d(z0.r, k_, st, pad2, ceil_mode=cm, count_include_pad=cip)
+            if z0.G is not None and z0.n_gens > 0:
+                M, N = z0.n_gens, z0.c.shape[0]
+                G_flat = z0.G.reshape((M * N,) + z0.c.shape[1:])
+                G_out = F.avg_pool2d(G_flat, k_, st, pad2, ceil_mode=cm, count_include_pad=cip)
+                G_new = G_out.reshape((M,) + tuple(c_new.shape))
+                g_mag = G_new.abs().sum(dim=0)
+            else:
+                G_new = None
+                g_mag = 0.0
+            r_new = r_new + 1e-12 * (c_new.abs() + g_mag + r_new)
+            return Zonotope(c_new, G_new, z0.sym_ids, r_new)
+        return None
+
+    def _fwd_zono(self, k, n, fb_o, cvals):
+        """Propagate Value Zonotope `Z_V` and Differential Zonotopes `Z_{E1}, Z_{E2}, Z_D`
+        through canonical node `n`, intersecting their sound enclosures with `rng`, `arng`, and `fb_o`."""
+        if self.z_max <= 0:
+            return
+        torch = _torch()
+        op, a = n.op, n.attrs
+        o = n.outputs[0]
+        c0_o = self.c0[o].double()
+
+        # ---- 1. Value Zonotope Z_V enclosing F(x) ----
+        zv_ins = [self._get_zv(k, i) if i is not None else None for i in n.inputs]
+        zv_o = self._zono_step_linear_or_basic(k, n, zv_ins, cvals, is_diff=False)
+        if zv_o is None:
+            if op == "mul":
+                acc = zv_ins[0]
+                for idx_m, zi in enumerate(zv_ins[1:], start=1):
+                    if k.values[n.inputs[idx_m]].kind == "const":
+                        acc = acc.scale(cvals[idx_m])
+                    elif idx_m == 1 and k.values[n.inputs[0]].kind == "const":
+                        acc = zi.scale(cvals[0])
+                    else:
+                        acc = Zonotope.mul(acc, zi, self.z_max)
+                zv_o = acc
+            elif op == "relu":
+                fl, fh = self._exact_range_any(n.inputs[0])
+                zv_o = zv_ins[0].relu_value(fl, fh, self._zalloc, self.z_promote, self.z_max)
+            elif op == "max_pool":
+                fl, fh = self._exact_range_any(n.inputs[0])
+                lo_fb, hi_fb = self.rng[o]
+                zv_o = self._zono_max_pool(zv_ins[0], fl, fh, lo_fb, hi_fb, a)
+            elif op in ("exp", "log", "sqrt", "rsqrt", "reciprocal", "tanh", "sigmoid",
+                        "erf", "sin", "cos", "gelu", "silu", "pow"):
+                fl, fh = self._exact_range_any(n.inputs[0])
+                sl, su = self._slope(op, n, fl, fh, cvals)
+                zv_o = zv_ins[0].unary_mvt_value(
+                    c0_o, self.c0[n.inputs[0]].double(), sl, su, fl, fh,
+                    self._zalloc, self.z_promote, self.z_max,
+                )
+            else:
+                rl, rh = self.rng[o]
+                zv_o = Zonotope.from_interval(rl, rh)
+
+        zlo, zhi = zv_o.bounds()
+        fin_v = torch.isfinite(zlo) & torch.isfinite(zhi) & (zlo <= zhi)
+        if bool(fin_v.all()):
+            rl, rh = self.rng[o]
+            rl_n = torch.maximum(rl, zlo)
+            rh_n = torch.minimum(rh, zhi)
+            ok = rl_n <= rh_n
+            rl_f = torch.where(ok, rl_n, rl)
+            rh_f = torch.where(ok, rh_n, rh)
+            self.rng[o] = (rl_f, rh_f)
+            v_z = torch.maximum((rh_f - c0_o).abs(), (c0_o - rl_f).abs())
+            fb_o[KV] = torch.minimum(fb_o[KV], v_z)
+        self.zv[o] = zv_o
+
+        # ---- 2. Differential Zonotopes Z_{E1}, Z_{E2}, Z_D ----
+        for kk in (KE1, KE2, KD):
+            if kk == KE1 and self.exact_ref:
+                continue
+            zd_ins = [self._get_zd(k, i, kk) if i is not None else None for i in n.inputs]
+            zd_o = self._zono_step_linear_or_basic(k, n, zd_ins, cvals, is_diff=True)
+            if zd_o is None:
+                if op == "mul":
+                    # Symmetric bilinear differential: mid(b)*da + mid(a)*db + rad(b)*|da| + rad(a)*|db|
+                    if len(n.inputs) == 2:
+                        i0, i1 = n.inputs[0], n.inputs[1]
+                        if k.values[i1].kind == "const":
+                            zd_o = zd_ins[0].scale(cvals[1])
+                        elif k.values[i0].kind == "const":
+                            zd_o = zd_ins[1].scale(cvals[0])
+                        else:
+                            al, ah = self._range_any(i0)
+                            bl, bh = self._range_any(i1)
+                            a_mid, a_rad = 0.5 * (al + ah), 0.5 * (ah - al)
+                            b_mid, b_rad = 0.5 * (bl + bh), 0.5 * (bh - bl)
+                            term_a = zd_ins[0].scale(b_mid)
+                            term_b = zd_ins[1].scale(a_mid)
+                            zd_o = Zonotope.add(term_a, term_b, self.z_max, sign_b=1.0)
+                            ma = zd_ins[0].max_abs()
+                            mb = zd_ins[1].max_abs()
+                            extra_r = b_rad * ma + a_rad * mb
+                            zd_o = Zonotope(zd_o.c, zd_o.G, zd_o.sym_ids, zd_o.r + extra_r)
+                elif op == "relu":
+                    inp = n.inputs[0]
+                    if inp is not None and k.values[inp].kind != "const":
+                        l1, u1, l2, u2 = self._relu_pair_ranges(inp, kk)
+                        ld_a, ud_a = self._arng_of(inp, kk)
+                        zdl, zdu = zd_ins[0].bounds()
+                        ld = torch.maximum(ld_a, zdl)
+                        ud = torch.minimum(ud_a, zdu)
+                        bad = ld > ud
+                        if bool(bad.any()):
+                            ld = torch.where(bad, ld_a, ld)
+                            ud = torch.where(bad, ud_a, ud)
+                        lam_u, mu_u, lam_l, mu_l = _neurodiff_relu_planes(l1, u1, l2, u2, ld, ud)
+                        zd_o = zd_ins[0].relu_diff(
+                            lam_u, mu_u, lam_l, mu_l, ld, ud,
+                            self._zalloc, self.z_promote, self.z_max,
+                        )
+                elif op == "max_pool":
+                    pl, ph = self._range_any(n.inputs[0])
+                    bk = fb_o[kk]
+                    ar_o = self.arng[kk].get(o)
+                    lo_fb = torch.maximum(ar_o[0], -bk) if ar_o is not None else -bk
+                    hi_fb = torch.minimum(ar_o[1], bk) if ar_o is not None else bk
+                    zd_o = self._zono_max_pool(zd_ins[0], pl, ph, lo_fb, hi_fb, a)
+                elif op in ("exp", "log", "sqrt", "rsqrt", "reciprocal", "tanh", "sigmoid",
+                            "erf", "sin", "cos", "gelu", "silu", "pow"):
+                    inp = n.inputs[0]
+                    pl, ph = self._range_any(inp)
+                    sl, su = self._slope(op, n, pl, ph, cvals)
+                    ld_a, ud_a = self._arng_of(inp, kk)
+                    mag_d = torch.minimum(zd_ins[0].max_abs(), torch.maximum(ld_a.abs(), ud_a.abs()))
+                    zd_o = zd_ins[0].unary_mvt_diff(sl, su, mag_d, self._zalloc, self.z_promote, self.z_max)
+            if zd_o is None:
+                bk = fb_o[kk]
+                ar_o = self.arng[kk].get(o)
+                lo_fb = torch.maximum(ar_o[0], -bk) if ar_o is not None else -bk
+                hi_fb = torch.minimum(ar_o[1], bk) if ar_o is not None else bk
+                zd_o = Zonotope.from_interval(lo_fb, hi_fb)
+
+            dlo, dhi = zd_o.bounds()
+            bk = fb_o[kk]
+            fin_d = torch.isfinite(dlo) & torch.isfinite(dhi) & (dlo <= dhi)
+            if bool(fin_d.all()):
+                ar_o = self.arng[kk].get(o)
+                base_lo = torch.maximum(ar_o[0], -bk) if ar_o is not None else -bk
+                base_hi = torch.minimum(ar_o[1], bk) if ar_o is not None else bk
+                lo_n = torch.maximum(base_lo, dlo)
+                hi_n = torch.minimum(base_hi, dhi)
+                ok = lo_n <= hi_n
+                lo_f = torch.where(ok, lo_n, base_lo)
+                hi_f = torch.where(ok, hi_n, base_hi)
+                self.arng[kk][o] = (lo_f, hi_f)
+                fb_o[kk] = torch.minimum(bk, torch.maximum(lo_f.abs(), hi_f.abs()))
+            self.zd[kk][o] = zd_o
+        fb_o[KD] = torch.minimum(fb_o[KD], fb_o[KE1] + fb_o[KE2])
+
+    def _l2_row_cap(self, k, n, fb_o, cvals, fl2):
+        """Per-row Cauchy-Schwarz cap |w_i^T e_in| <= ||w_i||_2 * ||e_in||_2 for matmul, conv,
+        and folded conv+batch_norm (tighter than matrix spectral norm sigma_max(W))."""
+        torch = _torch()
+        op, a = n.op, n.attrs
+
+        def get_l2(vid):
+            return fl2[vid] if vid in fl2 else self._l2_of(vid)
+
+        if op == "matmul":
+            i0, i1 = n.inputs[0], n.inputs[1]
+            if k.values[i1].kind == "const" and k.values[i0].kind != "const":
+                W = self.c0[i1].double()
+                wn = (W.norm() if W.dim() == 1 else W.norm(dim=-2)) * (1.0 + 1e-12)
+                l2_in = get_l2(i0).reshape((5,) + (1,) * (fb_o.dim() - 1))
+                wn_b = wn.reshape((1,) * (fb_o.dim() - wn.dim()) + tuple(wn.shape))
+                cap = l2_in * wn_b
+                fb_o = torch.minimum(fb_o, cap)
+            elif k.values[i0].kind == "const" and k.values[i1].kind != "const":
+                W = self.c0[i0].double()
+                wn = (W.norm() if W.dim() == 1 else W.norm(dim=-1)) * (1.0 + 1e-12)
+                l2_in = get_l2(i1).reshape((5,) + (1,) * (fb_o.dim() - 1))
+                if W.dim() >= 2 and fb_o.dim() >= 3:
+                    wn_b = wn.reshape((1,) * (fb_o.dim() - 2) + (wn.shape[-1], 1))
+                    fb_o = torch.minimum(fb_o, l2_in * wn_b)
+        elif op == "conv":
+            i0, i1 = n.inputs[0], n.inputs[1]
+            if k.values[i1].kind == "const":
+                W = self.c0[i1].double()
+                Co = W.shape[0]
+                wn = W.reshape(Co, -1).norm(dim=1) * (1.0 + 1e-12)
+                l2_in = get_l2(i0).reshape((5,) + (1,) * (fb_o.dim() - 1))
+                wn_b = wn.reshape((1, 1, Co) + (1,) * (fb_o.dim() - 3))
+                fb_o = torch.minimum(fb_o, l2_in * wn_b)
+        elif op == "batch_norm":
+            i0 = n.inputs[0]
+            src = self._conv_src.get(i0)
+            if src is not None:
+                c_in, c_w_id, _, c_inj_l2 = src
+                w, _, _, var = cvals[1:5]
+                s_bn = w.double() / torch.sqrt(var.double() + float(a["eps"]))
+                W = self.c0[c_w_id].double()
+                Co = W.shape[0]
+                shp_s = (-1,) + (1,) * (W.dim() - 1)
+                wn_f = (W * s_bn.reshape(shp_s)).reshape(Co, -1).norm(dim=1) * (1.0 + 1e-12)
+                l2_in = get_l2(c_in).reshape((5,) + (1,) * (fb_o.dim() - 1))
+                l2_inj = c_inj_l2.reshape((5,) + (1,) * (fb_o.dim() - 1))
+                wn_b = wn_f.reshape((1, 1, Co) + (1,) * (fb_o.dim() - 3))
+                sb_b = s_bn.abs().reshape((1, 1, Co) + (1,) * (fb_o.dim() - 3))
+                fb_o = torch.minimum(fb_o, l2_in * wn_b + l2_inj * sb_b)
+        fb_o[KD] = torch.minimum(fb_o[KD], fb_o[KE1] + fb_o[KE2])
+        return fb_o
+
     def _forward_unit(self, u, inj):
         torch = _torch()
         k = self.k
+        outs = {b.value_1 for b in u.outputs}
         fb = {}
+        fl2 = {}
         for b in u.inputs:
             fb[b.value_1] = self.bnd.get(b.value_1)
+            fl2[b.value_1] = self._l2_of(b.value_1)
         for nid in u.canonical_nodes_1:
             n = k.nodes[nid]
             ins = []
@@ -379,21 +1618,61 @@ class BacksubAnalyzer:
                 B[KV] = (hi - lo) / 2
                 self.c0[o] = (lo + hi) / 2
                 fb[o] = B
+                fl2[o] = B.reshape(5, -1).norm(dim=1) * (1.0 + 1e-12)
+                self.l2[o] = fl2[o]
+                if o not in outs and o not in self.bnd:
+                    self.ibnd[o] = B
+                if self.z_max > 0:
+                    self.zv[o] = Zonotope.from_interval(lo, hi)
+                    z0 = Zonotope.constant(torch.zeros_like(lo, dtype=torch.float64))
+                    for kk in (KE1, KE2, KD):
+                        self.zd[kk][o] = z0
                 continue
             ranges = [self._range_any(i) if i is not None else None for i in n.inputs]
             cvals = [self.c0.get(i) if i is not None else None for i in n.inputs]
             fb[o] = self.fwd(k, n, ins, ranges, self.rng[o], cvals)
-        outs = {b.value_1 for b in u.outputs}
-        for v, B in fb.items():
-            if v not in outs and B is not None and v not in self.bnd:
-                self.ibnd[v] = B
+            self._fwd_arng(k, n, fb[o], cvals)
+            self._fwd_zono(k, n, fb[o], cvals)
+            l2_o = self._l2_node(k, n, fb[o], cvals, fl2)
+            fb[o] = self._cap_by_l2(fb[o], l2_o)
+            fb[o] = self._l2_row_cap(k, n, fb[o], cvals, fl2)
+            l2_o = torch.minimum(l2_o, fb[o].reshape(5, -1).norm(dim=1) * (1.0 + 1e-12))
+            l2_o[KD] = torch.minimum(l2_o[KD], l2_o[KE1] + l2_o[KE2])
+            fl2[o] = l2_o
+            self.l2[o] = l2_o
+            if o not in outs and o not in self.bnd and fb[o] is not None:
+                self.ibnd[o] = fb[o]
         out = {}
         for b in u.outputs:
             v = b.value_1
             if fb.get(v) is None:
                 out[v] = None
                 continue
+            inj_l2 = self.kappa * inj[v].reshape(5, -1).norm(dim=1) * (1.0 + 1e-12)
             out[v] = fb[v] + self.kappa * inj[v]
+            if v in fl2:
+                l2_v = fl2[v] + inj_l2
+                l2_v = torch.minimum(l2_v, out[v].reshape(5, -1).norm(dim=1) * (1.0 + 1e-12))
+                l2_v[KD] = torch.minimum(l2_v[KD], l2_v[KE1] + l2_v[KE2])
+                self.l2[v] = l2_v
+                out[v] = self._cap_by_l2(out[v], l2_v)
+            if v in self._conv_src:
+                c_in, c_w_id, c_a, c_inj_prev = self._conv_src[v]
+                self._conv_src[v] = (c_in, c_w_id, c_a, c_inj_prev + inj_l2)
+            if v in self._lin_src:
+                l_in, l_kind, l_W, l_a, l_inj_prev = self._lin_src[v]
+                self._lin_src[v] = (l_in, l_kind, l_W, l_a, l_inj_prev + inj_l2)
+            for kind in (KE1, KE2, KD):
+                if v in self.arng[kind]:
+                    lo, hi = self.arng[kind][v]
+                    pad = self.kappa * inj[v][kind]
+                    self.arng[kind][v] = (lo - pad, hi + pad)
+                if self.z_max > 0 and v in self.zd[kind]:
+                    if kind == KE1 and self.exact_ref:
+                        continue
+                    self.zd[kind][v] = self.zd[kind][v].add_noise(
+                        self.kappa * inj[v][kind], self._zalloc, self.z_promote, self.z_max
+                    )
         return out
 
     def _check_discrete(self, k, n, ins):
@@ -432,23 +1711,423 @@ class BacksubAnalyzer:
         rows = loose.reshape(-1).nonzero().reshape(-1)
         if rows.numel() == 0:
             return B
-        self._contrib.clear()
+        win = None if final else (self.window or None)
+        return self._tighten_rows(vid, B, rows, window=win, clear_contrib=True)
+
+    def _tighten_rows(self, vid, B, rows, window=None, cur_unit=None, clear_contrib=False):
+        """Tighten `rows` of `vid` using CROWN (for F(x)), point backsub, and two-sided
+        NeuroDiff/ReluDiff differential back-substitution on KE1, KE2, and KD."""
+        torch = _torch()
+        if clear_contrib:
+            self._contrib.clear()
         t0 = time.time()
-        bs = self.backsub(vid, rows, window=None if final else (self.window or None))
+        shp = B.shape[1:]
         flat = B.reshape(5, -1).clone()
+        if bool((flat[KV, rows] > 0).any()):
+            cl, cu = self.crown_bounds(vid, rows, window=window, cur_unit=cur_unit)
+            c0_flat = self.c0[vid].double().reshape(-1)[rows]
+            rl, rh = self.rng[vid]
+            rl_f, rh_f = rl.reshape(-1).clone(), rh.reshape(-1).clone()
+            rl_f[rows] = torch.maximum(rl_f[rows], cl)
+            rh_f[rows] = torch.minimum(rh_f[rows], cu)
+            rl_f[rows] = torch.minimum(rl_f[rows], c0_flat)
+            rh_f[rows] = torch.maximum(rh_f[rows], c0_flat)
+            self.rng[vid] = (rl_f.reshape(rl.shape), rh_f.reshape(rh.shape))
+            v_crown = torch.maximum(rh_f[rows] - c0_flat, c0_flat - rl_f[rows])
+            flat[KV, rows] = torch.minimum(flat[KV, rows], v_crown)
+        bs = self.backsub(vid, rows, window=window, cur_unit=cur_unit)
         flat[:, rows] = torch.minimum(flat[:, rows], bs)
+        flat[KD, rows] = torch.minimum(flat[KD, rows], flat[KE1, rows] + flat[KE2, rows])
+
+        # Two-sided NeuroDiff/ReluDiff differential back-substitution for KE1, KE2, KD
+        for kind in (KE1, KE2, KD):
+            if kind == KE1 and self.exact_ref:
+                continue
+            if not bool((flat[kind, rows] > 0).any()):
+                continue
+            nd = self.neurodiff_backsub(vid, rows, kind, window=window, cur_unit=cur_unit)
+            if nd is None:
+                continue
+            nl, nu = nd
+            bk = flat[kind].reshape(shp)
+            ar = self.arng[kind].get(vid)
+            alo = torch.maximum(ar[0], -bk) if ar is not None else -bk
+            ahi = torch.minimum(ar[1], bk) if ar is not None else bk
+            alo_f = alo.reshape(-1).clone()
+            ahi_f = ahi.reshape(-1).clone()
+            lo_n = torch.maximum(alo_f[rows], nl)
+            hi_n = torch.minimum(ahi_f[rows], nu)
+            ok = lo_n <= hi_n
+            alo_f[rows] = torch.where(ok, lo_n, alo_f[rows])
+            ahi_f[rows] = torch.where(ok, hi_n, ahi_f[rows])
+            self.arng[kind][vid] = (alo_f.reshape(shp), ahi_f.reshape(shp))
+            nd_mag = torch.maximum(alo_f[rows].abs(), ahi_f[rows].abs())
+            flat[kind, rows] = torch.minimum(flat[kind, rows], nd_mag)
+
+        # Asymmetric triangle identity: P2 - P1 = (P2 - F) - (P1 - F)
+        if any(vid in self.arng[kk] for kk in (KE1, KE2, KD)):
+            def _fresh_ar(kk):
+                bk = flat[kk].reshape(shp)
+                ar = self.arng[kk].get(vid)
+                if ar is None:
+                    return -bk, bk
+                lo = torch.maximum(ar[0], -bk)
+                hi = torch.minimum(ar[1], bk)
+                bad = lo > hi
+                return (torch.where(bad, -bk, lo), torch.where(bad, bk, hi))
+            e1l, e1h = _fresh_ar(KE1)
+            e2l, e2h = _fresh_ar(KE2)
+            dl, dh = _fresh_ar(KD)
+            dl_t = torch.maximum(dl, e2l - e1h)
+            dh_t = torch.minimum(dh, e2h - e1l)
+            ok_t = dl_t <= dh_t
+            dl = torch.where(ok_t, dl_t, dl)
+            dh = torch.where(ok_t, dh_t, dh)
+            self.arng[KD][vid] = (dl, dh)
+            flat[KD] = torch.minimum(flat[KD], torch.maximum(dl.abs(), dh.abs()).reshape(-1))
+
+        flat[KD, rows] = torch.minimum(flat[KD, rows], flat[KE1, rows] + flat[KE2, rows])
         self.stats["backsub_rows"] += int(rows.numel())
         self.stats["backsub_seconds"] += time.time() - t0
         return flat.reshape(B.shape)
 
-    def _ancestors(self, vid, window=None):
+    def neurodiff_backsub(self, vid, rows, kind, window=None, cur_unit=None):
+        """Two-sided differential back-substitution for signed channel `kind` (KE1, KE2, KD)
+        using NeuroDiff's 9-state 3D convex ReLU relaxation + ReluDiff interval caps.
+
+        Returns (lo, hi) float64 tensors of shape (rows.numel(),), or None if no ancestor
+        ReLU is unstable for `kind` and no asymmetric window stop is reached.
+        """
+        torch = _torch()
+        k = self.k
+        nodes, seen = self._ancestors(vid, window, cur_unit=cur_unit)
+        has_asym_stop = any(v in self.arng[kind] for v in self._stops)
+        has_uns_relu = False
+        for nid in nodes:
+            n = k.nodes[nid]
+            if n.op == "relu":
+                inp = n.inputs[0]
+                if inp is None or k.values[inp].kind == "const":
+                    continue
+                l1, u1, l2, u2 = self._relu_pair_ranges(inp, kind)
+                both_stable = ((l1 >= 0.0) & (l2 >= 0.0)) | ((u1 <= 0.0) & (u2 <= 0.0))
+                if not bool(both_stable.all()):
+                    has_uns_relu = True
+                    break
+        if not has_uns_relu and not has_asym_stop:
+            return None
+
+        shape = tuple(k.values[vid].shape)
+        numel = int(np.prod(shape)) if shape else 1
+        biggest = max([int(np.prod(k.values[v].shape) or 1) for v in seen] + [numel])
+        budget = self.max_rows or max(1, int(float(getattr(self.cfg, "backsub_memory", 4e9))
+                                              // (biggest * 4 * 12)))
+        out_l = torch.empty(rows.numel(), dtype=torch.float64, device=self.dev)
+        out_u = torch.empty(rows.numel(), dtype=torch.float64, device=self.dev)
+        cdt = self.cdt
+        tau_r = self.TAU_SMALL if cdt != torch.float64 else 0.0
+        for s in range(0, rows.numel(), budget):
+            r = rows[s:s + budget]
+            Bn = r.numel()
+            c = torch.zeros((Bn, numel), dtype=cdt, device=self.dev)
+            c[torch.arange(Bn, device=self.dev), r] = 1
+            c_sh = c.reshape((Bn,) + shape)
+            cu = {vid: c_sh}
+            cl = {vid: c_sh.clone()}
+            bu = torch.zeros(Bn, dtype=torch.float64, device=self.dev)
+            bl = torch.zeros(Bn, dtype=torch.float64, device=self.dev)
+            accv_u = torch.zeros(Bn, dtype=torch.float64, device=self.dev) if self.prob else None
+            accv_l = torch.zeros(Bn, dtype=torch.float64, device=self.dev) if self.prob else None
+            for nid in nodes:
+                n = k.nodes[nid]
+                o = n.outputs[0]
+                if o not in cu and o not in cl:
+                    continue
+                aU = cu.pop(o, None)
+                aL = cl.pop(o, None)
+                I = self.inj.get(o)
+                if I is not None:
+                    Ik = I[kind].reshape(1, -1)
+                    if self.prob:
+                        Ik2 = Ik ** 2
+                        if aU is not None:
+                            accv_u += self._dot(Ik2, aU.abs().reshape(Bn, -1).T ** 2)[0]
+                        if aL is not None:
+                            accv_l += self._dot(Ik2, aL.abs().reshape(Bn, -1).T ** 2)[0]
+                    else:
+                        if aU is not None:
+                            bu += self._dot(Ik, aU.abs().reshape(Bn, -1).T)[0]
+                        if aL is not None:
+                            bl -= self._dot(Ik, aL.abs().reshape(Bn, -1).T)[0]
+                if n.op == "relu":
+                    inp = n.inputs[0]
+                    if inp is None or k.values[inp].kind == "const":
+                        continue
+                    l1, u1, l2, u2 = self._relu_pair_ranges(inp, kind)
+                    ld, ud = self._arng_of(inp, kind)
+                    lam_u, mu_u, lam_l, mu_l = _neurodiff_relu_planes(l1, u1, l2, u2, ld, ud)
+                    lu_c, ll_c = lam_u.to(cdt), lam_l.to(cdt)
+                    b_in = self._inb(k, n, 0)
+                    fin_mu = bool(torch.isfinite(mu_u).all() and torch.isfinite(mu_l).all())
+                    if aU is not None:
+                        aUp = aU.clamp(min=0)
+                        aUn = aU.clamp(max=0)
+                        if fin_mu:
+                            bu += (aUp.double() * mu_u + aUn.double() * mu_l).reshape(Bn, -1).sum(1)
+                        else:
+                            tp = torch.where(aUp > 0, aUp.double() * mu_u, torch.zeros_like(aUp, dtype=torch.float64))
+                            tn = torch.where(aUn < 0, aUn.double() * mu_l, torch.zeros_like(aUn, dtype=torch.float64))
+                            bu += (tp + tn).reshape(Bn, -1).sum(1)
+                        if tau_r and b_in is not None:
+                            bu += tau_r * self._dot(b_in[kind].reshape(1, -1),
+                                                    aU.abs().reshape(Bn, -1).T)[0]
+                        gU = aUp * lu_c + aUn * ll_c
+                        cu[inp] = cu[inp] + gU if inp in cu else gU
+                    if aL is not None:
+                        aLp = aL.clamp(min=0)
+                        aLn = aL.clamp(max=0)
+                        if fin_mu:
+                            bl += (aLp.double() * mu_l + aLn.double() * mu_u).reshape(Bn, -1).sum(1)
+                        else:
+                            tp = torch.where(aLp > 0, aLp.double() * mu_l, torch.zeros_like(aLp, dtype=torch.float64))
+                            tn = torch.where(aLn < 0, aLn.double() * mu_u, torch.zeros_like(aLn, dtype=torch.float64))
+                            bl += (tp + tn).reshape(Bn, -1).sum(1)
+                        if tau_r and b_in is not None:
+                            bl -= tau_r * self._dot(b_in[kind].reshape(1, -1),
+                                                    aL.abs().reshape(Bn, -1).T)[0]
+                        gL = aLp * ll_c + aLn * lu_c
+                        cl[inp] = cl[inp] + gL if inp in cl else gL
+                    continue
+                R = self.residual(k, n)
+                if R is not None:
+                    Rk = R[kind].reshape(1, -1)
+                    if aU is not None:
+                        bu += self._dot(Rk, aU.abs().reshape(Bn, -1).T)[0]
+                    if aL is not None:
+                        bl -= self._dot(Rk, aL.abs().reshape(Bn, -1).T)[0]
+                if aU is not None and aL is not None:
+                    cat = torch.cat([aU, aL], dim=0)
+                    for i, gi in zip(n.inputs, self.pvjp(k, n, cat)):
+                        if i is not None and gi is not None:
+                            gU, gL = gi[:Bn], gi[Bn:]
+                            cu[i] = cu[i] + gU if i in cu else gU
+                            cl[i] = cl[i] + gL if i in cl else gL
+                elif aU is not None:
+                    for i, gi in zip(n.inputs, self.pvjp(k, n, aU)):
+                        if i is not None and gi is not None:
+                            cu[i] = cu[i] + gi if i in cu else gi
+                elif aL is not None:
+                    for i, gi in zip(n.inputs, self.pvjp(k, n, aL)):
+                        if i is not None and gi is not None:
+                            cl[i] = cl[i] + gi if i in cl else gi
+            for v, aU in cu.items():
+                if self._bounds_of(v) is not None:
+                    lv, hv = self._arng_of(v, kind)
+                    aUp = aU.clamp(min=0).double()
+                    aUn = aU.clamp(max=0).double()
+                    bu += (aUp * hv + aUn * lv).reshape(Bn, -1).sum(1)
+            for v, aL in cl.items():
+                if self._bounds_of(v) is not None:
+                    lv, hv = self._arng_of(v, kind)
+                    aLp = aL.clamp(min=0).double()
+                    aLn = aL.clamp(max=0).double()
+                    bl += (aLp * lv + aLn * hv).reshape(Bn, -1).sum(1)
+            if self.prob:
+                bu = bu + self.kappa * torch.sqrt(accv_u)
+                bl = bl - self.kappa * torch.sqrt(accv_l)
+            # Sign-safe outward safety margin for float64 accumulation
+            out_u[s:s + Bn] = bu + bu.abs() * 1e-6
+            out_l[s:s + Bn] = bl - bl.abs() * 1e-6
+        return out_l, out_u
+
+    def crown_bounds(self, vid, rows, window=None, cur_unit=None):
+        """Two-sided CROWN/DeepPoly bounds [L, U] on the shared exact function F(x) for `rows`.
+
+        Operates in deviation coordinates delta_y = F(x) - F(c0) so affine layers introduce zero
+        centering bias, while unstable ReLUs use the exact asymmetric triangle relaxation
+        (upper: lam * z + mu; lower: alpha * z with alpha = 1[u > -l])."""
+        torch = _torch()
+        k = self.k
+        nodes, seen = self._ancestors(vid, window, cur_unit=cur_unit)
+        shape = tuple(k.values[vid].shape)
+        numel = int(np.prod(shape)) if shape else 1
+        biggest = max([int(np.prod(k.values[v].shape) or 1) for v in seen] + [numel])
+        budget = self.max_rows or max(1, int(float(getattr(self.cfg, "backsub_memory", 4e9))
+                                              // (biggest * 4 * 12)))
+        c0_rows = self.c0[vid].double().reshape(-1)[rows]
+        out_l = torch.empty(rows.numel(), dtype=torch.float64, device=self.dev)
+        out_u = torch.empty(rows.numel(), dtype=torch.float64, device=self.dev)
+        cdt = self.cdt
+        B_vid = self._bounds_of(vid)
+        for s in range(0, rows.numel(), budget):
+            r = rows[s:s + budget]
+            Bn = r.numel()
+            c = torch.zeros((Bn, numel), dtype=cdt, device=self.dev)
+            c[torch.arange(Bn, device=self.dev), r] = 1
+            c_sh = c.reshape((Bn,) + shape)
+            cu = {vid: c_sh}
+            cl = {vid: c_sh.clone()}
+            bu = torch.zeros(Bn, dtype=torch.float64, device=self.dev)
+            bl = torch.zeros(Bn, dtype=torch.float64, device=self.dev)
+            for nid in nodes:
+                n = k.nodes[nid]
+                o = n.outputs[0]
+                if o not in cu and o not in cl:
+                    continue
+                aU = cu.pop(o, None)
+                aL = cl.pop(o, None)
+                if n.op == "relu":
+                    inp = n.inputs[0]
+                    if inp is None or k.values[inp].kind == "const":
+                        continue
+                    lo, hi = self._exact_range_any(inp)
+                    cz = self.c0[inp].double()
+                    cy = torch.relu(cz)
+                    act = lo >= 0
+                    ina = hi <= 0
+                    uns = (~act) & (~ina)
+                    fin = torch.isfinite(lo) & torch.isfinite(hi)
+                    uns_f = uns & fin
+                    denom = torch.where(uns_f, (hi - lo).clamp(min=1e-30), torch.ones_like(hi))
+                    lam = torch.where(act, torch.ones_like(hi),
+                                      torch.where(uns_f, hi / denom,
+                                                  torch.where(uns, torch.ones_like(hi),
+                                                              torch.zeros_like(hi))))
+                    mu = torch.where(uns_f, (-hi * lo) / denom, torch.zeros_like(hi))
+                    alp = torch.where(act, torch.ones_like(hi),
+                                      torch.where(uns_f & ((lo + hi) > 0), torch.ones_like(hi),
+                                                  torch.zeros_like(hi)))
+                    # Deviation-coordinate biases: d_mu_U >= 0, d_mu_L <= 0
+                    d_mu_u = (lam * cz + mu - cy).clamp(min=0.0)
+                    d_mu_l = (alp * cz - cy).clamp(max=0.0)
+                    lam_c, alp_c = lam.to(cdt), alp.to(cdt)
+                    b_in_v = self._inb(k, n, 0)
+                    tau_r = self.TAU_SMALL if cdt != torch.float64 else 0.0
+                    if aU is not None:
+                        aUp = aU.clamp(min=0)
+                        aUn = aU.clamp(max=0)
+                        bu += (aUp.double() * d_mu_u + aUn.double() * d_mu_l).reshape(Bn, -1).sum(1)
+                        if tau_r and b_in_v is not None:
+                            bu += tau_r * self._dot(b_in_v[KV].reshape(1, -1),
+                                                    aU.abs().reshape(Bn, -1).T)[0]
+                        gU = aUp * lam_c + aUn * alp_c
+                        cu[inp] = cu[inp] + gU if inp in cu else gU
+                    if aL is not None:
+                        aLp = aL.clamp(min=0)
+                        aLn = aL.clamp(max=0)
+                        bl += (aLp.double() * d_mu_l + aLn.double() * d_mu_u).reshape(Bn, -1).sum(1)
+                        if tau_r and b_in_v is not None:
+                            bl -= tau_r * self._dot(b_in_v[KV].reshape(1, -1),
+                                                    aL.abs().reshape(Bn, -1).T)[0]
+                        gL = aLp * alp_c + aLn * lam_c
+                        cl[inp] = cl[inp] + gL if inp in cl else gL
+                    continue
+                if n.op == "max_pool":
+                    inp = n.inputs[0]
+                    if inp is None or k.values[inp].kind == "const":
+                        continue
+                    _, hi_in = self._exact_range_any(inp)
+                    p_mp, k_mp, st_mp, dil_mp = self._pool_args(n.attrs)
+                    u_max = torch.nn.functional.max_pool2d(
+                        torch.nn.functional.pad(hi_in, p_mp, value=-math.inf),
+                        k_mp, st_mp, 0, dil_mp, ceil_mode=n.attrs.get("ceil_mode", False))
+                    if bool(torch.isfinite(u_max).all()):
+                        unstable = self._max_unstable(k, n)
+                        stable_c = (~unstable).to(cdt).unsqueeze(0)
+                        y0 = self.c0[o].double()
+                        d_mu_u = (u_max - y0).clamp(min=0.0) * unstable.double()
+                        # DeepPoly max_pool in deviation coords:
+                        #   lower: delta_y >= delta_{x_{argmax(c0)}} (0 bias everywhere)
+                        #   upper: exact on stable windows, constant d_mu_u on unstable windows
+                        c_u = (aU.clamp(min=0) * stable_c + aU.clamp(max=0)) if aU is not None else None
+                        c_l = (aL.clamp(min=0) + aL.clamp(max=0) * stable_c) if aL is not None else None
+                        if aU is not None:
+                            bu += (aU.clamp(min=0).double() * d_mu_u).reshape(Bn, -1).sum(1)
+                        if aL is not None:
+                            bl += (aL.clamp(max=0).double() * d_mu_u).reshape(Bn, -1).sum(1)
+                        x0 = self.c0[inp].to(cdt)
+                        if c_u is not None and c_l is not None:
+                            c_cat = torch.cat([c_u, c_l], dim=0)
+                            xb = x0.unsqueeze(0).expand((2 * Bn,) + tuple(x0.shape)).reshape(
+                                (2 * Bn * x0.shape[0],) + tuple(x0.shape[1:])).clone().requires_grad_(True)
+                            with torch.enable_grad():
+                                y_mp = self.eval64(k, n, [xb])
+                                (gx,) = torch.autograd.grad(y_mp, xb, c_cat.reshape(y_mp.shape))
+                            gx = gx.reshape((2 * Bn,) + tuple(x0.shape))
+                            gU, gL = gx[:Bn], gx[Bn:]
+                            cu[inp] = cu[inp] + gU if inp in cu else gU
+                            cl[inp] = cl[inp] + gL if inp in cl else gL
+                        elif c_u is not None:
+                            xb = x0.unsqueeze(0).expand((Bn,) + tuple(x0.shape)).reshape(
+                                (Bn * x0.shape[0],) + tuple(x0.shape[1:])).clone().requires_grad_(True)
+                            with torch.enable_grad():
+                                y_mp = self.eval64(k, n, [xb])
+                                (gx,) = torch.autograd.grad(y_mp, xb, c_u.reshape(y_mp.shape))
+                            gU = gx.reshape((Bn,) + tuple(x0.shape))
+                            cu[inp] = cu[inp] + gU if inp in cu else gU
+                        elif c_l is not None:
+                            xb = x0.unsqueeze(0).expand((Bn,) + tuple(x0.shape)).reshape(
+                                (Bn * x0.shape[0],) + tuple(x0.shape[1:])).clone().requires_grad_(True)
+                            with torch.enable_grad():
+                                y_mp = self.eval64(k, n, [xb])
+                                (gx,) = torch.autograd.grad(y_mp, xb, c_l.reshape(y_mp.shape))
+                            gL = gx.reshape((Bn,) + tuple(x0.shape))
+                            cl[inp] = cl[inp] + gL if inp in cl else gL
+                        continue
+                R = self.residual(k, n)
+                if R is not None:
+                    Rv = R[KV].reshape(1, -1)
+                    if aU is not None:
+                        bu += self._dot(Rv, aU.abs().reshape(Bn, -1).T)[0]
+                    if aL is not None:
+                        bl -= self._dot(Rv, aL.abs().reshape(Bn, -1).T)[0]
+                if aU is not None and aL is not None:
+                    cat = torch.cat([aU, aL], dim=0)
+                    for i, gi in zip(n.inputs, self.pvjp(k, n, cat)):
+                        if i is not None and gi is not None:
+                            gU, gL = gi[:Bn], gi[Bn:]
+                            cu[i] = cu[i] + gU if i in cu else gU
+                            cl[i] = cl[i] + gL if i in cl else gL
+                elif aU is not None:
+                    for i, gi in zip(n.inputs, self.pvjp(k, n, aU)):
+                        if i is not None and gi is not None:
+                            cu[i] = cu[i] + gi if i in cu else gi
+                elif aL is not None:
+                    for i, gi in zip(n.inputs, self.pvjp(k, n, aL)):
+                        if i is not None and gi is not None:
+                            cl[i] = cl[i] + gi if i in cl else gi
+            for v, aU in cu.items():
+                if v in self.c0 and self._bounds_of(v) is not None:
+                    lv, hv = self._exact_range_any(v)
+                    cv = self.c0[v].double()
+                    dp = (hv - cv).clamp(min=0.0)
+                    dn = (lv - cv).clamp(max=0.0)
+                    aUp = aU.clamp(min=0).double()
+                    aUn = aU.clamp(max=0).double()
+                    bu += (aUp * dp + aUn * dn).reshape(Bn, -1).sum(1)
+            for v, aL in cl.items():
+                if v in self.c0 and self._bounds_of(v) is not None:
+                    lv, hv = self._exact_range_any(v)
+                    cv = self.c0[v].double()
+                    dp = (hv - cv).clamp(min=0.0)
+                    dn = (lv - cv).clamp(max=0.0)
+                    aLp = aL.clamp(min=0).double()
+                    aLn = aL.clamp(max=0).double()
+                    bl += (aLp * dn + aLn * dp).reshape(Bn, -1).sum(1)
+            # Outward safety margin for float64 center rounding & analysis arithmetic
+            r64_s = B_vid[K64].reshape(-1)[r] if B_vid is not None else 0.0
+            out_u[s:s + Bn] = c0_rows[s:s + Bn] + bu.clamp(min=0.0) * (1 + 1e-6) + r64_s
+            out_l[s:s + Bn] = c0_rows[s:s + Bn] + bl.clamp(max=0.0) * (1 + 1e-6) - r64_s
+        return out_l, out_u
+
+    def _ancestors(self, vid, window=None, cur_unit=None):
         """Nodes to back-substitute through, in reverse topological order. With a window,
         stop at outputs of units more than `window` mixing units upstream: their own
         (already computed) bounds are used there."""
         k = self.k
         lim = None
         if window:
-            u = self.unit_of.get(vid)
+            u = cur_unit if cur_unit is not None else self.unit_of.get(vid)
             if u is not None:
                 lim = self.mix_idx[u.id] - window
         self._stops = set()
@@ -476,7 +2155,7 @@ class BacksubAnalyzer:
                        key=pos.get, reverse=True)
         return nodes, seen
 
-    def backsub(self, vid, rows, window=None):
+    def backsub(self, vid, rows, window=None, cur_unit=None):
         """Bounds (5 kinds) for the given flat element indices of `vid`.
 
         Coefficients are point vectors (the midpoint Jacobian of every step). What a step's
@@ -485,7 +2164,7 @@ class BacksubAnalyzer:
         later steps."""
         torch = _torch()
         k = self.k
-        nodes, seen = self._ancestors(vid, window)
+        nodes, seen = self._ancestors(vid, window, cur_unit=cur_unit)
         shape = tuple(k.values[vid].shape)
         numel = int(np.prod(shape)) if shape else 1
         biggest = max([int(np.prod(k.values[v].shape) or 1) for v in seen] + [numel])
@@ -1063,6 +2742,17 @@ class BacksubAnalyzer:
             lo, hi = R(0)
             sl, sh = self._slope(op, n, lo, hi, cvals)
             r = x * _mag(sl, sh)
+            if op == "relu" and g is self.k:
+                inp = n.inputs[0]
+                lo_v, hi_v = self._exact_range_any(inp)
+                c_out = torch.relu(cvals[0])
+                v_cap = torch.maximum(torch.relu(hi_v) - c_out, c_out - torch.relu(lo_v))
+                r[KV] = torch.minimum(r[KV], v_cap)
+                for idx, side_j in ((KE1, 1), (KE2, 2)):
+                    lj, hj = self._side_range_any(inp, side_j)
+                    r[idx] = torch.minimum(r[idx], torch.relu(hj) - torch.relu(lj))
+                r[KD] = torch.minimum(r[KD], torch.relu(hi) - torch.relu(lo))
+                r[KD] = torch.minimum(r[KD], r[KE1] + r[KE2])
             if op == "sqrt":
                 r = torch.minimum(r, torch.sqrt(x))
             return r
@@ -1170,18 +2860,37 @@ class BacksubAnalyzer:
             sl, sh = self._slope(op, n, lo, hi, [self.c0.get(i) for i in n.inputs])
             J["m"], J["r"] = (sl + sh) / 2, (sh - sl) / 2
             if op == "relu" and getattr(self.cfg, "relu_point_slope", True):
-                # An unstable ReLU whose range lies mostly on one side: take the slope of that
-                # side (1 or 0). For a, a' in [lo, hi],
-                #   slope 1: |relu(a) - relu(a') - (a - a')| = |min(a,0) - min(a',0)|
-                #            <= min(|a - a'|, -lo)
-                #   slope 0: |relu(a) - relu(a')| <= min(|a - a'|, hi)
-                # which beats the midpoint slope's |a - a'| / 2 when the short side is short.
-                pos = (lo + hi) > 0
-                gap = torch.where(pos, (-lo).clamp(min=0), hi.clamp(min=0))
-                use = (sl != sh) & (gap < 0.25 * (hi - lo))
-                J["m"] = torch.where(use, pos.double(), J["m"])
-                J["r"] = torch.where(use, torch.zeros_like(J["r"]), J["r"])
-                J["gap"] = torch.where(use, gap, torch.full_like(gap, math.inf))
+                # For any slope m in [0, 1] and any a, a' in [lo, hi] with |a - a'| <= Delta:
+                #   |relu(a) - relu(a') - m(a - a')| <= min(max(m, 1-m)*Delta, max(m*|lo|, (1-m)*hi))
+                # Pick per-element the slope in {0, 1, chord=hi/(hi-lo), 0.5} minimizing the
+                # residual on the D channel (with exact geometric caps applied to all 5 channels
+                # in `residual()`).
+                uns = sl != sh
+                b_in = self._inb(g, n, 0)
+                delta_d = b_in[KD] if b_in is not None else (hi - lo) / 2
+                neg_lo = (-lo).clamp(min=0.0)
+                pos_hi = hi.clamp(min=0.0)
+                denom = (hi - lo).clamp(min=1e-30)
+                m_ch = torch.where(uns, pos_hi / denom, J["m"])
+                r_0 = torch.minimum(delta_d, pos_hi)
+                r_1 = torch.minimum(delta_d, neg_lo)
+                r_half = torch.minimum(0.5 * delta_d, 0.5 * torch.maximum(neg_lo, pos_hi))
+                r_ch = torch.minimum(torch.maximum(m_ch, 1.0 - m_ch) * delta_d,
+                                     (neg_lo * pos_hi) / denom)
+                # Choose minimum-residual slope among {0.5, chord, 0, 1}
+                m_best = torch.full_like(lo, 0.5)
+                r_best = r_half
+                better = r_ch < r_best
+                m_best = torch.where(better, m_ch, m_best)
+                r_best = torch.where(better, r_ch, r_best)
+                better = r_0 < r_best
+                m_best = torch.where(better, torch.zeros_like(m_best), m_best)
+                r_best = torch.where(better, r_0, r_best)
+                better = r_1 < r_best
+                m_best = torch.where(better, torch.ones_like(m_best), m_best)
+                J["m"] = torch.where(uns, m_best, J["m"])
+                J["r"] = torch.where(uns, torch.zeros_like(J["r"]), J["r"])
+                J["relu_opt"] = True
         elif op in ("mul", "div", "matmul", "max", "min", "abs"):
             rs = [R(i) for i in range(len(n.inputs))]
             J["mid"] = [(lo + hi) / 2 for lo, hi in rs]
@@ -1246,11 +2955,39 @@ class BacksubAnalyzer:
         if op in ("relu", "exp", "log", "sqrt", "rsqrt", "reciprocal", "tanh", "sigmoid", "erf",
                   "sin", "cos", "gelu", "silu", "pow"):
             J = self._jac(g, n)
-            R = b[0] * J["r"]
-            if "gap" in J:
-                gp = J["gap"].unsqueeze(0)
-                R = R + torch.where(torch.isfinite(gp), torch.minimum(b[0], gp),
-                                    torch.zeros_like(R))
+            if op == "relu" and J.get("relu_opt"):
+                inp = n.inputs[0]
+                m = J["m"]
+                lip = torch.maximum(m, 1.0 - m)
+                lo_v, hi_v = self._exact_range_any(inp)
+                lo_1, hi_1 = self._side_range_any(inp, 1)
+                lo_2, hi_2 = self._side_range_any(inp, 2)
+                lo_d, hi_d = self._range_any(inp)
+                ranges_k = (
+                    (KV, lo_v, hi_v),
+                    (KE1, lo_1, hi_1),
+                    (KE2, lo_2, hi_2),
+                    (KD, lo_d, hi_d),
+                    (K64, lo_v, hi_v),
+                )
+                R = torch.zeros_like(b[0])
+                for kk, lk, hk in ranges_k:
+                    bk = b[0][kk]
+                    act_k = lk >= 0
+                    ina_k = hk <= 0
+                    uns_k = (~act_k) & (~ina_k)
+                    cap_k = torch.maximum(m * (-lk).clamp(min=0.0), (1.0 - m) * hk.clamp(min=0.0))
+                    rk = torch.where(
+                        act_k, (1.0 - m) * bk,
+                        torch.where(ina_k, m * bk, torch.minimum(lip * bk, cap_k)),
+                    )
+                    R[kk] = rk
+            else:
+                R = b[0] * J["r"]
+                if "gap" in J:
+                    gp = J["gap"].unsqueeze(0)
+                    R = R + torch.where(torch.isfinite(gp), torch.minimum(b[0], gp),
+                                        torch.zeros_like(R))
         elif op == "mul":
             J = self._jac(g, n)
             R = 0
@@ -1326,21 +3063,20 @@ class BacksubAnalyzer:
         u = 2.0 ** -24
         return min(2.0 ** -12, 2 * (T + 2) * u / (1 - (T + 2) * u))
 
-    def _res_max(self, g, n, b):
-        """max = convex combination of the candidates; the point step routes to the argmax at
-        the center, so the rest is at most 2 * max over the candidates of the bound."""
+    def _max_unstable(self, g, n):
+        """Boolean mask [out_shape] of windows/reductions where >= 2 candidates can achieve max/min."""
         torch = _torch()
         F = torch.nn.functional
-        if b is None:
-            return None
+        J = self._jcache.setdefault(n.id, {})
+        hit = J.get("max_unstable")
+        if hit is not None:
+            return hit
         a = n.attrs
         lo, hi = self._range_any(n.inputs[0])
         if n.op == "max_pool":
             p, k_, st, dil = self._pool_args(a)
             lp = F.pad(lo, p, value=-math.inf)
             hp = F.pad(hi, p, value=-math.inf)
-            mx_lo = F.max_pool2d(lp, k_, st, 0, dil, ceil_mode=a.get("ceil_mode", False))
-            # a window is unstable if some element other than the max can reach max_lo
             out_shape = tuple(g.values[n.outputs[0]].shape)
             N, C, H, W = lp.shape
             ul = F.unfold(lp.reshape(N * C, 1, H, W), k_, dil, 0, st)
@@ -1350,27 +3086,44 @@ class BacksubAnalyzer:
                 raise _unsupported_op("max_pool window layout (ceil_mode/padding) not supported")
             best = ul.amax(1, keepdim=True)
             unstable = ((uh >= best).sum(1) > 1).reshape(out_shape)
+        else:
+            axes = a.get("axes") or tuple(range(lo.dim()))
+            if n.op == "reduce_min":
+                lo, hi = -hi, -lo
+            best = lo
+            for ax in axes:
+                best = best.amax(dim=ax, keepdim=True)
+            cnt = (hi >= best).double()
+            for ax in axes:
+                cnt = cnt.sum(dim=ax, keepdim=True)
+            unstable = cnt > 1
+            if not a.get("keepdim", False):
+                unstable = unstable.squeeze(tuple(axes))
+        J["max_unstable"] = unstable
+        return unstable
+
+    def _res_max(self, g, n, b):
+        """On stable windows (unique winner), pvjp routes 1 to the winner with 0 residual.
+        On unstable windows, pvjp routes 0, so |max(a) - max(b) - 0| <= 1 * max_i |a_i - b_i|."""
+        torch = _torch()
+        F = torch.nn.functional
+        if b is None:
+            return None
+        a = n.attrs
+        unstable = self._max_unstable(g, n)
+        if n.op == "max_pool":
+            p, k_, st, dil = self._pool_args(a)
             bm = torch.stack([F.max_pool2d(F.pad(b[i], p, value=0.0), k_, st, 0, dil,
                                            ceil_mode=a.get("ceil_mode", False))
                               for i in range(5)])
-            del mx_lo
-            return 2 * bm * unstable.double()
-        axes = a.get("axes") or tuple(range(lo.dim()))
-        if n.op == "reduce_min":
-            lo, hi = -hi, -lo
-        best = lo
-        for ax in axes:
-            best = best.amax(dim=ax, keepdim=True)
-        cnt = (hi >= best).double()
+            return bm * unstable.double()
+        axes = a.get("axes") or tuple(range(self._range_any(n.inputs[0])[0].dim()))
         bm = b
         for ax in axes:
-            cnt = cnt.sum(dim=ax, keepdim=True)
             bm = bm.amax(dim=ax + 1, keepdim=True)
-        unstable = (cnt > 1).double()
-        R = 2 * bm * unstable.unsqueeze(0)
         if not a.get("keepdim", False):
-            R = R.squeeze(tuple(ax + 1 for ax in axes))
-        return R
+            bm = bm.squeeze(tuple(ax + 1 for ax in axes))
+        return bm * unstable.double().unsqueeze(0)
 
     def _res_softmax(self, g, n, b):
         torch = _torch()
@@ -1534,12 +3287,16 @@ class BacksubAnalyzer:
             res[0] = self._lin_vjp(op, a, shapes[0], c.shape[1:], g=g, n=n)(c)
             return res
         if op in ("reduce_max", "reduce_min", "max_pool"):
+            unstable = self._max_unstable(g, n)
+            if bool(unstable.all()):
+                return res
+            c_stab = c * (~unstable).to(cdt).unsqueeze(0)
             x0 = to(self.c0[ins[0]])
             xb = x0.unsqueeze(0).expand((Bn,) + tuple(x0.shape)).reshape(
                 (Bn * x0.shape[0],) + tuple(x0.shape[1:])).clone().requires_grad_(True)
             with torch.enable_grad():
                 y = self.eval64(g, n, [xb])
-                (gx,) = torch.autograd.grad(y, xb, c.reshape(y.shape))
+                (gx,) = torch.autograd.grad(y, xb, c_stab.reshape(y.shape))
             res[0] = gx.reshape((Bn,) + tuple(x0.shape))
             return res
         if op == "softmax":
@@ -1739,6 +3496,7 @@ class BacksubAnalyzer:
         inv2 = {v: nid for nid, v in k2.items()}
         det = getattr(self.cfg, "assume_deterministic_kernels", True)
         same_kernel = False
+        same_tvm = False
         for nid in n1:
             a1, a2 = g1.nodes[nid], g2.nodes[inv2[k1[nid]]]
             if a1.op in EXACT_OPS or a1.op == "cast":
@@ -1747,9 +3505,23 @@ class BacksubAnalyzer:
             if ek is not None and ek == self._eager_kernel(2, a2):
                 same_kernel = True       # one kernel, bitwise-equal inputs, equal attributes
                 continue
+            if det and self._same_tvm_cuda(a1, a2):
+                same_tvm = True          # identical compiled TVM CUDA C source & toolkit on GPU
+                continue
             if a1.op in ("matmul", "conv"):
                 o1 = self._order(1, a1, g1)
                 o2 = self._order(2, a2, g2)
+                if not (isinstance(o1, fpm.Known) and isinstance(o2, fpm.Known) and
+                        o1.tree == o2.tree and o1.fp == o2.fp and o1.fp != "either"):
+                    return False
+                continue
+            if a1.op in ("reduce_sum", "reduce_mean", "avg_pool"):
+                i1_, s1_ = self._impl(1, a1)
+                i2_, s2_ = self._impl(2, a2)
+                if a1.op != "reduce_sum" and i1_.get("backend") != i2_.get("backend"):
+                    return False
+                o1 = self.oracle.order(i1_, s1_, "reduce_sum", self._nterms(g1, a1))
+                o2 = self.oracle.order(i2_, s2_, "reduce_sum", self._nterms(g2, a2))
                 if not (isinstance(o1, fpm.Known) and isinstance(o2, fpm.Known) and
                         o1.tree == o2.tree and o1.fp == o2.fp and o1.fp != "either"):
                     return False
@@ -1762,7 +3534,20 @@ class BacksubAnalyzer:
                 "PyTorch eager kernels are deterministic: the same operator on bitwise-equal "
                 "inputs (same attributes, shapes, device and process) returns bitwise-equal "
                 "results")
+        if same_tvm:
+            self.assumptions.add(
+                "TVM CUDA kernels compiled from identical generated CUDA C source with the same "
+                "nvcc toolkit and GPU are deterministic on bitwise-equal inputs")
         return True
+
+    def _same_tvm_cuda(self, a1, a2) -> bool:
+        i1, _ = self._impl(1, a1)
+        i2, _ = self._impl(2, a2)
+        if i1.get("backend") != "tvm" or i2.get("backend") != "tvm":
+            return False
+        h1, h2 = i1.get("cuda_sha256"), i2.get("cuda_sha256")
+        return (h1 is not None and h1 == h2 and i1.get("nvcc") == i2.get("nvcc")
+                and i1.get("device") == i2.get("device"))
 
     def _eager_kernel(self, j, node):
         """The source operators behind a raw node when PyTorch's own kernels run all of them
@@ -1784,9 +3569,23 @@ class BacksubAnalyzer:
 
     def _separate(self, j, node):
         st = self.st
+        raw_g = st.raw[j]
         for o in node.meta.get("origins", ()):
             src = st.src[j].nodes.get(o)
             impl = src.meta.get("impl", st.src[j].meta.get("impl", {})) if src else {}
+            if impl.get("backend") == "tvm" and impl.get("fuse", False):
+                # In fused TVM CUDA kernels, nvcc only contracts add/sub with a direct mul operand;
+                # div/sqrt/mul and add/sub without a mul operand remain single IEEE operations.
+                if node.op in ("add", "sub"):
+                    has_mul = any(
+                        raw_g.producer(inp) is not None and raw_g.producer(inp).op == "mul"
+                        for inp in node.inputs if inp is not None
+                    )
+                    if has_mul:
+                        return False
+                elif node.op not in ("div", "sqrt", "mul", "cast"):
+                    return False
+                continue
             if st.compute_count[j][o] == 1:
                 continue
             if impl.get("backend") in DSL_BACKENDS and src is not None and \
@@ -1837,7 +3636,8 @@ class BacksubAnalyzer:
             cv = canon.values[b.value_1 if j == 1 else b.value_2]
             if cv.origin is not None:
                 by_origin.setdefault(cv.origin, idx)
-        c0, rng, r = {}, {}, {}
+        c0, rng, r, x_l2 = {}, {}, {}, {}
+        k_err = KE1 if j == 1 else KE2
         for vid in raw_ins:
             v = g.values[vid]
             if v.kind == "const":
@@ -1856,6 +3656,12 @@ class BacksubAnalyzer:
             c0[vid] = self.c0[cv]
             rng[vid] = (lo, hi)
             r[vid] = 0.0
+            if np.dtype(v.dtype).kind == "f":
+                l2_cv = self._l2_of(cv)
+                c_norm = float(self.c0[cv].double().norm().item())
+                l2_tri = (c_norm + float(l2_cv[KV] + l2_cv[K64] + l2_cv[k_err])) * (1.0 + 1e-11)
+                r_norm = float(_mag(lo, hi).norm().item()) * (1.0 + 1e-11)
+                x_l2[vid] = min(l2_tri, r_norm)
         for nid in nodes:
             n = g.nodes[nid]
             ins_c = [c0.get(i) if i is not None else None for i in n.inputs]
@@ -1869,10 +3675,14 @@ class BacksubAnalyzer:
                 r[o] = 0.0
                 continue
             prop = self._prop_side(g, n, ins_r, r, ins_c, (lo, hi))
-            loc = self._rho(g, n, ins_r, (lo, hi), ins_c, side=j)
+            xl2_in = x_l2.get(n.inputs[0]) if n.inputs else None
+            loc = self._rho(g, n, ins_r, (lo, hi), ins_c, side=j, x_l2=xl2_in)
             tot = prop + loc
             rng[o] = (lo - tot, hi + tot)
             r[o] = tot
+            if n.op in ("reshape", "permute", "slice", "pad", "relu", "neg", "abs") \
+                    and xl2_in is not None:
+                x_l2[o] = xl2_in
         out = {}
         inside = set(nodes)
         boundary = [o for nid in nodes for o in g.nodes[nid].outputs
@@ -1896,12 +3706,7 @@ class BacksubAnalyzer:
         return out
 
     def _range_side(self, vid, j):
-        B = self.bnd.get(vid)
-        if B is None:
-            return self.rng[vid]
-        c = self.c0[vid]
-        s = B[KV] + B[K64] + (B[KE1] if j == 1 else B[KE2])
-        return c - s, c + s
+        return self._side_range_any(vid, j)
 
     def _prop_side(self, g, n, ins_r, r, ins_c, out_r):
         """Forward propagation of the within-unit rounding of earlier operations."""
@@ -1954,7 +3759,7 @@ class BacksubAnalyzer:
 
     # ---- local rounding of one operation, per element ----
 
-    def _rho(self, g, n, ins_r, out_r, ins_c, side, fmt=None):
+    def _rho(self, g, n, ins_r, out_r, ins_c, side, fmt=None, x_l2=None):
         torch = _torch()
         op, a = n.op, n.attrs
         out = g.values[n.outputs[0]]
@@ -2013,7 +3818,7 @@ class BacksubAnalyzer:
             arg = (1 / SQRT_PI) * INV_SQRT2 * u * (2 / math.e) * 1.01
             return (arg + 0.5 * X * q * (2 * u + 2 * eta) + tail) * fpm.SAFETY
         if op in ("matmul", "conv", "reduce_sum", "reduce_mean", "avg_pool"):
-            return self._rho_accum(g, n, ins_r, out_r, side, fmt)
+            return self._rho_accum(g, n, ins_r, out_r, side, fmt, x_l2=x_l2)
         if op in ("softmax", "log_softmax"):
             return self._rho_softmax(n, ins_r[0], out_r, fmt)
         if op in ("layer_norm", "rms_norm"):
@@ -2105,7 +3910,7 @@ class BacksubAnalyzer:
 
     # ---- accumulations per element ----
 
-    def _rho_accum(self, g, n, ins_r, out_r, side, fmt):
+    def _rho_accum(self, g, n, ins_r, out_r, side, fmt, x_l2=None):
         torch = _torch()
         op, a = n.op, n.attrs
         u, eta = fmt.u, fmt.eta
@@ -2113,9 +3918,9 @@ class BacksubAnalyzer:
             # float64 reference: any order; every node weight is at most the total, so
             # sum_k M_k <= (K - 1) W, plus leaf roundings. No sort needed at u = 2^-53.
             if op == "matmul":
-                X = self._matmul_leaf_fn(g, n, ins_r)
+                X = self._matmul_leaf_fn(g, n, ins_r, x_l2=x_l2)
             elif op == "conv":
-                X = self._conv_leaf_fn(g, n, ins_r)
+                X = self._conv_leaf_fn(g, n, ins_r, x_l2=x_l2)
             else:
                 X = self._reduce_leaf_fn(g, n, ins_r)
             K = X("count")
@@ -2131,9 +3936,9 @@ class BacksubAnalyzer:
         products = op in ("matmul", "conv")
         bias = self._bias_leaf(g, n) if side != 0 else None
         if op == "matmul":
-            X = self._matmul_leaf_fn(g, n, ins_r)
+            X = self._matmul_leaf_fn(g, n, ins_r, x_l2=x_l2)
         elif op == "conv":
-            X = self._conv_leaf_fn(g, n, ins_r)
+            X = self._conv_leaf_fn(g, n, ins_r, x_l2=x_l2)
         else:
             X = self._reduce_leaf_fn(g, n, ins_r)
         rho = self._order_sigma(order, X, fmt, products) if self.prob else \
@@ -2223,18 +4028,11 @@ class BacksubAnalyzer:
         _, ex = torch.frexp(M)
         return torch.where(M > 0, torch.ldexp(torch.ones_like(M), ex - 1), torch.zeros_like(M))
 
-    def _signed_core(self, lo, hi, spec):
+    def _signed_core(self, lo, hi, spec, cs_cap=None):
         """Sums over the tree nodes of pow2floor(node magnitude bound) for leaf intervals
         lo, hi [rows, K, cols] (summed along K). `spec` = (mode, zero_init, gamma, keta,
-        ranges). Returns per (rows, cols):
-          "leaf"  sum_i pow2floor(|x_i|)                   (separately rounded products)
-          "seq"   sequential chain in natural order        (mode "seq")
-          "any"   the largest sum over all binary trees    (mode "any")
-          "tree"  a known binary tree                      (mode ("tree", SumTree))
-          per range (a, b): ("seq", a, b), ("leaf", a, b) for a chain from 0 over leaves
-          a..b-1, and its exact sum's enclosure ("lo", a, b), ("hi", a, b), ("abs", a, b).
-        gamma multiplies the magnitude sum W of the node (accumulated rounding below it, plus
-        the rounding of this float64 evaluation); keta is added to every node magnitude."""
+        ranges). Optional `cs_cap` [rows, cols] is a certified Cauchy-Schwarz upper bound on
+        sum_k |leaf_k|, soundly capping subset/prefix sums and total leaf magnitudes."""
         torch = _torch()
         mode, zero, g_, keta, ranges = spec
         K = lo.shape[1]
@@ -2242,13 +4040,19 @@ class BacksubAnalyzer:
         up = 1 + 2.0 ** -40
         p2 = lambda M: self._pow2floor(M * up)       # noqa: E731
         sq = bool(self.prob)                           # second moments (probabilistic model)
+        cs = cs_cap[:, None, :] if cs_cap is not None else None
         la = p2(A)
-        out = {"leaf": la.sum(1)}
+        leaf_sum = la.sum(1)
+        if cs_cap is not None:
+            leaf_sum = torch.minimum(leaf_sum, cs_cap * up)
+        out = {"leaf": leaf_sum}
         if sq:
             out["leaf2"] = (la * la).sum(1)
         del la
         if mode == "seq":
             PA = torch.cumsum(A, dim=1)
+            if cs is not None:
+                PA = torch.minimum(PA, cs)
             M = _mag(torch.cumsum(lo, dim=1), torch.cumsum(hi, dim=1))
             M = torch.minimum(M, PA) + keta + g_ * (PA + keta)
             M = p2(M if zero else M[:, 1:])
@@ -2259,6 +4063,9 @@ class BacksubAnalyzer:
             G = torch.maximum(hi.clamp(min=0).sum(1, keepdim=True),
                               (-lo).clamp(min=0).sum(1, keepdim=True))
             top = torch.cumsum(torch.sort(A, dim=1, descending=True).values, dim=1)[:, 1:]
+            if cs is not None:
+                G = torch.minimum(G, cs)
+                top = torch.minimum(top, cs)
             M = torch.minimum(top, G * (1 + K * 2.0 ** -50)) + keta + g_ * (top + keta)
             M = p2(M)
             out["any"] = M.sum(1)
@@ -2281,8 +4088,9 @@ class BacksubAnalyzer:
                 NL[:, nodes] = NL[:, left] + NL[:, right]
                 NH[:, nodes] = NH[:, left] + NH[:, right]
                 NA[:, nodes] = NA[:, left] + NA[:, right]
-            M = torch.minimum(_mag(NL[:, nt:], NH[:, nt:]), NA[:, nt:]) + keta \
-                + g_ * (NA[:, nt:] + keta)
+            NA_int = torch.minimum(NA[:, nt:], cs) if cs is not None else NA[:, nt:]
+            M = torch.minimum(_mag(NL[:, nt:], NH[:, nt:]), NA_int) + keta \
+                + g_ * (NA_int + keta)
             M = p2(M)
             out["tree"] = M.sum(1)
             if sq:
@@ -2292,12 +4100,17 @@ class BacksubAnalyzer:
             if b <= a:
                 continue
             PA = torch.cumsum(A[:, a:b], dim=1)
+            if cs is not None:
+                PA = torch.minimum(PA, cs)
             PL, PH = torch.cumsum(lo[:, a:b], dim=1), torch.cumsum(hi[:, a:b], dim=1)
             M = torch.minimum(_mag(PL, PH), PA) + keta + g_ * (PA + keta)
             M = p2(M)
             out[("seq", a, b)] = M.sum(1)
             la = p2(A[:, a:b])
-            out[("leaf", a, b)] = la.sum(1)
+            ls = la.sum(1)
+            if cs_cap is not None:
+                ls = torch.minimum(ls, cs_cap * up)
+            out[("leaf", a, b)] = ls
             if sq:
                 out[("seq2", a, b)] = (M * M).sum(1)
                 out[("leaf2", a, b)] = (la * la).sum(1)
@@ -2305,7 +4118,7 @@ class BacksubAnalyzer:
                 PL[:, -1], PH[:, -1], PA[:, -1]
         return out
 
-    def _mm_signed(self, al, ah, bl, bh, spec):
+    def _mm_signed(self, al, ah, bl, bh, spec, cs_cap=None):
         """_signed_core over the leaves A[..., m, k] * B[..., k, n] of a matmul."""
         torch = _torch()
         K = al.shape[-1]
@@ -2313,6 +4126,7 @@ class BacksubAnalyzer:
         M, N = al.shape[-2], bl.shape[-1]
         al, ah = [t.expand(lead + (M, K)).reshape(-1, M, K) for t in (al, ah)]
         bl, bh = [t.expand(lead + (K, N)).reshape(-1, K, N) for t in (bl, bh)]
+        cs_f = cs_cap.expand(lead + (M, N)).reshape(-1, M, N) if cs_cap is not None else None
         a_point, b_point = torch.equal(al, ah), torch.equal(bl, bh)
         res = {}
         chunk = max(1, int(2e7 // max(1, K * N)))
@@ -2329,7 +4143,8 @@ class BacksubAnalyzer:
                     hi = torch.maximum(torch.maximum(p1, p2), torch.maximum(p3, p4))
                     del p3, p4
                 del p1, p2
-                for k_, v in self._signed_core(lo, hi, spec).items():
+                cs_c = cs_f[bi, m0:m0 + chunk, :] if cs_f is not None else None
+                for k_, v in self._signed_core(lo, hi, spec, cs_cap=cs_c).items():
                     if k_ not in res:
                         res[k_] = torch.empty((al.shape[0], M, N), dtype=torch.float64,
                                               device=self.dev)
@@ -2344,7 +4159,7 @@ class BacksubAnalyzer:
     #   "sorted_weighted" -> sum_i s_(i) min(i, K-1) over ascending sorted leaves (1-based)
     #   "max2" -> max(X_0, X_1) (for an FMA over two products)
 
-    def _matmul_leaf_fn(self, g, n, ins_r):
+    def _matmul_leaf_fn(self, g, n, ins_r, x_l2=None):
         torch = _torch()
         (al, ah), (bl, bh) = ins_r
         A, B = _mag(al, ah), _mag(bl, bh)
@@ -2355,6 +4170,11 @@ class BacksubAnalyzer:
         Bm = B.unsqueeze(-1) if B1 else B
         out_shape = tuple(g.values[n.outputs[0]].shape)
         ramp = torch.arange(K, 0, -1, dtype=torch.float64, device=self.dev)
+        cs_mm = None
+        if x_l2 is not None and math.isfinite(x_l2) and torch.equal(bl, bh):
+            wn = Bm.norm(dim=-2, keepdim=True) * (1.0 + 1e-11)
+            cs_mm = (x_l2 * wn).expand(torch.broadcast_shapes(Am.shape[:-2], Bm.shape[:-2])
+                                       + (Am.shape[-2], Bm.shape[-1]))
 
         def fix(t):
             return t.reshape(out_shape)
@@ -2363,7 +4183,10 @@ class BacksubAnalyzer:
             if kind == "count":
                 return K
             if kind == "sum":
-                return fix(torch.matmul(Am, Bm))
+                s = torch.matmul(Am, Bm)
+                if cs_mm is not None:
+                    s = torch.minimum(s, cs_mm)
+                return fix(s)
             if kind == "ramp":
                 return fix(torch.matmul(Am * ramp, Bm))
             if isinstance(kind, tuple) and kind[0] == "range":
@@ -2381,7 +4204,8 @@ class BacksubAnalyzer:
             if isinstance(kind, tuple) and kind[0] == "signed":
                 lead1 = lambda t: t.unsqueeze(0) if A1 else t        # noqa: E731
                 last1 = lambda t: t.unsqueeze(-1) if B1 else t       # noqa: E731
-                st = self._mm_signed(lead1(al), lead1(ah), last1(bl), last1(bh), kind[1])
+                st = self._mm_signed(lead1(al), lead1(ah), last1(bl), last1(bh), kind[1],
+                                     cs_cap=cs_mm)
                 return {k_: fix(v) for k_, v in st.items()}
             raise ValueError(kind)
         return f
@@ -2429,7 +4253,7 @@ class BacksubAnalyzer:
                 of[bi, m0:m0 + chunk] = (s * coef[None, :, None]).sum(1)
         return out
 
-    def _conv_leaf_fn(self, g, n, ins_r):
+    def _conv_leaf_fn(self, g, n, ins_r, x_l2=None):
         torch = _torch()
         F = torch.nn.functional
         a = n.attrs
@@ -2439,12 +4263,18 @@ class BacksubAnalyzer:
             raise _unsupported_op("convolution with a variable kernel")
         K = int(np.prod(Wm.shape[1:]))
         ramp = torch.arange(K, 0, -1, dtype=torch.float64, device=self.dev).reshape(Wm.shape[1:])
+        cs_ch = None
+        if x_l2 is not None and math.isfinite(x_l2):
+            cs_ch = x_l2 * Wm.reshape(Wm.shape[0], -1).norm(dim=1) * (1.0 + 1e-11)
 
         def f(kind):
             if kind == "count":
                 return K
             if kind == "sum":
-                return self._conv(Xm, Wm, a)
+                s = self._conv(Xm, Wm, a)
+                if cs_ch is not None:
+                    s = torch.minimum(s, cs_ch.reshape((1, -1) + (1,) * (s.dim() - 2)))
+                return s
             if kind == "ramp":
                 return self._conv(Xm, Wm * ramp, a)
             if isinstance(kind, tuple) and kind[0] == "range":
@@ -2469,11 +4299,12 @@ class BacksubAnalyzer:
             if isinstance(kind, tuple) and kind[0] == "stats":
                 return self._sorted_weighted_conv(Xm, Wm, a, stats_ranges=kind[1])
             if isinstance(kind, tuple) and kind[0] == "signed":
-                return self._sorted_weighted_conv(Xm, Wm, a, signed=(xl, xh, wl, kind[1]))
+                return self._sorted_weighted_conv(Xm, Wm, a, signed=(xl, xh, wl, kind[1]),
+                                                  cs_ch=cs_ch)
             raise ValueError(kind)
         return f
 
-    def _sorted_weighted_conv(self, Xm, Wm, a, stats_ranges=None, signed=None):
+    def _sorted_weighted_conv(self, Xm, Wm, a, stats_ranges=None, signed=None, cs_ch=None):
         torch = _torch()
         F = torch.nn.functional
         if signed is not None:
@@ -2520,10 +4351,11 @@ class BacksubAnalyzer:
                     if signed is not None:
                         wv = Ws[gi, o0:o0 + chunk_o, :, None]
                         p1, p2 = wv * cl[ni, gi, None, :, :], wv * ch[ni, gi, None, :, :]
-                        st_ = self._signed_core(torch.minimum(p1, p2), torch.maximum(p1, p2),
-                                                spec)
-                        del p1, p2
                         sl_ = slice(gi * og + o0, gi * og + o0 + wv.shape[0])
+                        cs_c = cs_ch[sl_][:, None].expand(wv.shape[0], L) if cs_ch is not None else None
+                        st_ = self._signed_core(torch.minimum(p1, p2), torch.maximum(p1, p2),
+                                                spec, cs_cap=cs_c)
+                        del p1, p2
                         for k_, v in st_.items():
                             if k_ not in stats:
                                 stats[k_] = torch.empty((N, O, L), dtype=torch.float64,
