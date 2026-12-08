@@ -61,7 +61,7 @@ DSL_BACKENDS = {"triton", "tilelang"}
 # (for example "inductor", whose generated kernels fuse operations and may contract a*b+c into
 # an FMA) must not be bounded with these rules.
 MODELED_BACKENDS = {"eager", "torch", "torch.export", "triton", "tilelang", "onnxruntime_gpu",
-                    "onnx", "tvm"}
+                    "onnx", "tvm", "mlir"}
 
 
 def unmodeled_backends(match) -> list:
@@ -251,6 +251,27 @@ class OrderOracle:
         backend = impl.get("backend", "unknown")
         if backend == "tvm":
             return self._tvm_order(impl, source_op, op, n)
+        if backend == "mlir":
+            if op == "conv":
+                self.assumptions.add(
+                    "IREE MLIR CUDA: convolution lowered via MLIR linalg/GPU implicit-GEMM "
+                    "(sum of products, no Winograd/FFT)")
+            self.assumptions.add(
+                "IREE MLIR CUDA: IEEE 754 binary32, arbitrary reduction tree and FMA contraction")
+            return fpm.AnyTree("either" if op in ("matmul", "conv") else "separate")
+        if backend in DSL_BACKENDS and impl.get("reduction_order"):
+            ro = str(impl["reduction_order"])
+            fp_mode = "fma" if op in ("matmul", "conv") else "separate"
+            if ro == "sequential":
+                self.assumptions.add(
+                    f"{backend} custom kernel: sequential fp32 reduction order over {n} terms")
+                return fpm.Known(self._sequential(n), fp_mode, evidence=f"{backend} kernel source")
+            if ro == "chunks":
+                return self._dsl_order(backend, impl, n)
+            if ro == "any_tree":
+                self.assumptions.add(
+                    f"{backend} custom kernel: parallel/tiled reduction bounded over any binary tree")
+                return fpm.AnyTree("either")
         if op in ("matmul", "conv"):
             if backend in DSL_BACKENDS and _base_op(source_op) in SWAPPED_SOURCE and \
                     getattr(self.cfg, "trust_dsl_kernel_order", True):
@@ -309,6 +330,39 @@ class OrderOracle:
                 "sum over its reduction axes from a zero accumulator (verified statically from "
                 "lowered TIR)")
             return fpm.Known(self._sequential(n), "separate", evidence="tvm scheduled TIR")
+        rt = impl.get("tir_reduction_tree")
+        if isinstance(rt, dict):
+            T = int(rt.get("T", 0))
+            L = int(rt.get("L", 0))
+            smode = str(rt.get("stride_mode", ""))
+            if (T >= 2 and (T & (T - 1)) == 0 and L >= 1 and T * L == n
+                    and smode in ("strided", "contiguous")):
+                cache_key = ("tvm_tree", T, L, smode)
+                tree = self._seq.get(cache_key)
+                if tree is None:
+                    total = n + T
+                    ch = []
+                    roots = []
+                    for t in range(T):
+                        prev = n + t
+                        for i in range(L):
+                            leaf = (i * T + t) if smode == "strided" else (t * L + i)
+                            ch.append((prev, leaf))
+                            prev = total + len(ch) - 1
+                        roots.append(prev)
+                    off = T // 2
+                    while off >= 1:
+                        for t in range(off):
+                            ch.append((roots[t], roots[t + off]))
+                            roots[t] = total + len(ch) - 1
+                        off //= 2
+                    tree = fpm.SumTree(n, ch, n_zero=T, name=f"tvm_tree({T}x{L},{smode})")
+                    self._seq[cache_key] = tree
+                fp_mode = "either" if op in ("matmul", "conv") else "separate"
+                self.assumptions.add(
+                    f"tvm scheduled TIR+CUDA ({T}x{L} {smode} cross-thread halving tree, "
+                    "no atomics/extern libs): verified statically from lowered TIR and CUDA C")
+                return fpm.Known(tree, fp_mode, evidence="tvm scheduled TIR+CUDA")
         if op == "conv":
             self.assumptions.add(
                 "tvm scheduled TIR (no cuBLAS/cuDNN): convolution is lowered to TIR loops (sum "
@@ -369,6 +423,9 @@ class FloatErrorInterpreter(UnitInterpreter):
         if "tvm" in backends:
             self.assumptions.add("TVM Relax CUDA: legalized to scheduled TIR (no cuBLAS/cuDNN), "
                                  "IEEE 754 binary32 with nvcc FMA contraction")
+        if "mlir" in backends:
+            self.assumptions.add("IREE MLIR CUDA: lowered via torch->linalg->gpu->nvvm to CUDA VMFB, "
+                                 "IEEE 754 binary32 with arbitrary reduction tree and FMA contraction")
         self.assumptions.add("IEEE 754 binary32/64, round to nearest even, gradual underflow, "
                              "no fast-math contraction except FMA where stated")
 
@@ -667,6 +724,11 @@ class FloatErrorInterpreter(UnitInterpreter):
                 src = st.src[j].nodes.get(o)
                 impl = src.meta.get("impl", st.src[j].meta.get("impl", {})) if src else {}
                 if impl.get("backend") == "tvm" and impl.get("fuse", False):
+                    return False
+                if impl.get("backend") == "mlir":
+                    return False
+                if (impl.get("backend") == "onnxruntime_gpu"
+                        and impl.get("graph_optimization", "all") != "disable"):
                     return False
                 if st.compute_count[j][o] == 1:
                     continue

@@ -90,12 +90,16 @@ class CertifierConfig:
     zonotope_generators: int = 256         # max shared noise symbols per zonotope (0: disable)
     backward_opt_steps: int = 25           # backward_block: Adam steps for coupled (x, delta) planes
     backward_alpha_steps: int = 12         # backward_block: Adam steps for alpha-CROWN value ranges
+    backward_shared_alpha_rows: int = 64   # backward_block: stratified top-K rows for shared-alpha CNN CROWN (0: off)
     backward_inter_window: int = 0         # backward_block: optional window for wide (>2048) intermediate layers (0: full depth)
     input_splits: int = 0                  # BaB input splitting budget (0: single pass, >0: max splits)
     split_heuristic: str = "sb"            # sb (Smart Branching) | fsb (Filtered SB) | longest
     split_fsb_topk: int = 4                # FSB candidate lookahead count
     split_clip: bool = True                # Clip-and-Verify linear domain clipping when epsilon is set
     split_opt_on_leaves: bool = False      # run coupled Adam opt during BaB tree search (False: fast leaves + opt worst)
+    relu_splits: int = 0                   # BaB ReLU-splitting (beta-CROWN) budget (0: off, >0: max splits)
+    relu_split_heuristic: str = "babsr"    # babsr | area | early
+    fast_l2: bool = False                  # skip dense 8192x8192 finite-Toeplitz SDP/ECLIPSE (keep Fourier LipSDP)
 
     @classmethod
     def from_any(cls, configure) -> "CertifierConfig":
@@ -313,7 +317,11 @@ class TensorProgramCertifier:
         if cfg.reference == "exact" and (cfg.method not in ("backsub", "backward_block") or cfg.interpreter is not None):
             raise ValueError("reference='exact' needs method='backsub' or 'backward_block'")
         if cfg.method in ("backsub", "backward_block") and cfg.interpreter is None:
-            if cfg.input_splits > 0:
+            if cfg.relu_splits > 0:
+                from .relu_split import ReLUSplitCertifier
+                an = ReLUSplitCertifier(m, self.input_domain, cfg, self.example_inputs())
+                interp, name = an, f"ReLUSplitCertifier({cfg.relu_split_heuristic})"
+            elif cfg.input_splits > 0:
                 from .input_split import InputSplitCertifier
                 an = InputSplitCertifier(m, self.input_domain, cfg, self.example_inputs())
                 interp, name = an, f"InputSplitCertifier({cfg.split_heuristic})"
@@ -331,6 +339,12 @@ class TensorProgramCertifier:
                 return inconclusive(e.reason, e.detail, e.unit)
             except fpm.UnsupportedFormat as e:
                 return inconclusive(Inconclusive.UNSUPPORTED_PATH, str(e))
+            import math as _math
+            if any(_math.isnan(v) or _math.isinf(v) for lo, hi, d in trip for v in (lo, hi, d)):
+                return inconclusive(
+                    Inconclusive.BOUND_ABOVE_EPSILON,
+                    "certified bound overflowed float64 (NaN/inf)",
+                )
             outs = [ErrorTriple(lo, hi, d) for lo, hi, d in trip]
             unknown = sorted(an.unknown_orders if hasattr(an, "unknown_orders") else an.oracle.unknown_orders)
             notes = [str(an.stats), f"reference: {ref}"]
@@ -360,6 +374,20 @@ class TensorProgramCertifier:
                                   assumptions=sorted(getattr(interp, "assumptions", ())),
                                   unit_reports=list(getattr(interp, "reports", ())))
         return self._finish(res, cfg)
+
+    def build_runtime_certifier(self, *, instrument_kernels: bool = True,
+                                verify_bitwise: bool = True):
+        """Build a `RuntimeCertifier` that instruments optimized kernels with lightweight
+        auxiliary error outputs and computes tight input-specific bounds at runtime."""
+        from .runtime_cert import RuntimeCertifier
+        return RuntimeCertifier(
+            self.tensor_program_1,
+            self.tensor_program_2,
+            self.example_inputs(),
+            configure=self.config,
+            instrument_kernels=instrument_kernels,
+            verify_bitwise=verify_bitwise,
+        )
 
     @staticmethod
     def _finish(res, cfg):

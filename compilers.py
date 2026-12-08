@@ -254,8 +254,9 @@ class _TraceableMasks:
     """During ONNX export, build HF attention masks without vmap.
 
     transformers uses a vmap-based mask builder on torch >= 2.6, which the TorchScript ONNX
-    exporter cannot trace (RuntimeError: _Map_base::at). Its pre-2.6 builder makes the same mask
-    with plain tensor ops.
+    exporter cannot trace (RuntimeError: _Map_base::at). Replacing both `sdpa_mask` and
+    `_vmap_for_bhqkv` with plain 4D tensor broadcasting builds the exact same mask for
+    bidirectional and causal (GPT-2 / Llama / SmolLM2) models.
     """
 
     def __enter__(self):
@@ -264,29 +265,57 @@ class _TraceableMasks:
         except ImportError:
             self.mu = None
             return self
-        self.mu, self.saved = mu, mu.sdpa_mask
-        mu.sdpa_mask = mu.sdpa_mask_older_torch
+        self.mu = mu
+        self.saved = getattr(mu, "sdpa_mask", None)
+        self.saved_vmap = getattr(mu, "_vmap_for_bhqkv", None)
+        if hasattr(mu, "sdpa_mask_older_torch"):
+            mu.sdpa_mask = mu.sdpa_mask_older_torch
+        if self.saved_vmap is not None:
+            def _broadcast_for_bhqkv(mask_function, bh_indices: bool = True):
+                def _fn(batch_idx, head_idx, q_idx, kv_idx):
+                    if bh_indices:
+                        b = batch_idx[:, None, None, None]
+                        h = head_idx[None, :, None, None]
+                        q = q_idx[None, None, :, None]
+                        k = kv_idx[None, None, None, :]
+                        out = mask_function(b, h, q, k)
+                        return out.expand(
+                            batch_idx.shape[0], head_idx.shape[0],
+                            q_idx.shape[0], kv_idx.shape[0],
+                        )
+                    q = q_idx[:, None]
+                    k = kv_idx[None, :]
+                    out = mask_function(batch_idx, head_idx, q, k)
+                    return out.expand(q_idx.shape[0], kv_idx.shape[0])
+                return _fn
+            mu._vmap_for_bhqkv = _broadcast_for_bhqkv
         return self
 
     def __exit__(self, *exc):
         if self.mu is not None:
-            self.mu.sdpa_mask = self.saved
+            if self.saved is not None:
+                self.mu.sdpa_mask = self.saved
+            if self.saved_vmap is not None:
+                self.mu._vmap_for_bhqkv = self.saved_vmap
 
 
-def export_onnx(model, example_inputs, opset=17):
+def export_onnx(model, example_inputs, opset=17, out_dir=None, do_constant_folding=True):
     """Export to ONNX with a dynamic batch dimension. Reuses an earlier export of the same model."""
-    key = _model_key(model, example_inputs, f"opset{opset}")
-    d = os.path.join(WORK_DIR, "onnx", key)
+    if out_dir is None:
+        key = _model_key(model, example_inputs, f"opset{opset}_cf{int(bool(do_constant_folding))}")
+        d = os.path.join(WORK_DIR, "onnx", key)
+    else:
+        d = out_dir
     path = os.path.join(d, "model.onnx")
     names = [f"input_{i}" for i in range(len(example_inputs))]
     if not os.path.isfile(path):
         os.makedirs(d, exist_ok=True)
-        tmp = os.path.join(d, "tmp.onnx")
+        tmp = os.path.join(d, f"tmp.{os.getpid()}.{time.time_ns()}.onnx")
         with torch.no_grad(), _TraceableMasks():
             torch.onnx.export(
                 model, tuple(example_inputs), tmp, input_names=names, output_names=["output"],
                 dynamic_axes={n: {0: "batch"} for n in names + ["output"]},
-                opset_version=opset, do_constant_folding=True, dynamo=False)
+                opset_version=opset, do_constant_folding=bool(do_constant_folding), dynamo=False)
         os.replace(tmp, path)   # external weight files keep the names written at export
     return path, names
 
@@ -299,24 +328,27 @@ _ORT_LEVELS = {"disable": "ORT_DISABLE_ALL", "basic": "ORT_ENABLE_BASIC",
                "extended": "ORT_ENABLE_EXTENDED", "all": "ORT_ENABLE_ALL"}
 
 
-def compile_ort(model, example_inputs, graph_optimization="all", conv_algo_search="EXHAUSTIVE"):
+def compile_ort(model, example_inputs, graph_optimization="all", conv_algo_search="EXHAUSTIVE",
+                cache_dir=None, extract_mode=None):
     import onnxruntime as ort
     if hasattr(ort, "preload_dlls"):
         ort.preload_dlls()
     dev = _require_cuda(model, "onnxruntime_gpu")
     t = time.time()
-    path, names = export_onnx(model, example_inputs)
+    path, names = export_onnx(model, example_inputs, out_dir=cache_dir)
+    opt_dir = cache_dir or os.path.dirname(path)
+    os.makedirs(opt_dir, exist_ok=True)
     so = ort.SessionOptions()
     so.graph_optimization_level = getattr(ort.GraphOptimizationLevel, _ORT_LEVELS[graph_optimization])
     so.log_severity_level = 3
     # Save the graph ONNX Runtime actually runs (after its fusions) for graph extraction.
-    optimized = os.path.join(os.path.dirname(path),
-                             f"ort_optimized_{graph_optimization}.onnx")
-    so.optimized_model_filepath = optimized
-    so.add_session_config_entry("session.optimized_model_external_initializers_file_name",
-                                f"ort_optimized_{graph_optimization}.weights")
-    so.add_session_config_entry("session.optimized_model_external_initializers_min_size_in_bytes",
-                                "1024")
+    optimized = os.path.join(opt_dir, f"ort_optimized_{graph_optimization}.onnx")
+    if not os.path.isfile(optimized):
+        so.optimized_model_filepath = optimized
+        so.add_session_config_entry("session.optimized_model_external_initializers_file_name",
+                                    f"ort_optimized_{graph_optimization}.weights")
+        so.add_session_config_entry("session.optimized_model_external_initializers_min_size_in_bytes",
+                                    "1024")
     dev_id = dev.index if dev.index is not None else torch.cuda.current_device()
     providers = [("CUDAExecutionProvider", {"device_id": dev_id, "use_tf32": 0,
                                              "cudnn_conv_algo_search": conv_algo_search})]
@@ -325,19 +357,29 @@ def compile_ort(model, example_inputs, graph_optimization="all", conv_algo_searc
         raise RuntimeError(f"ORT fell back to {sess.get_providers()}")
     import numpy as np
     np_types = {torch.float32: np.float32, torch.int64: np.int64, torch.int32: np.int32}
+    out_names = [o.name for o in sess.get_outputs()]
 
     def run(*inputs):
         io = sess.io_binding()
         xs = [x.to(dev).contiguous() for x in inputs]
         for n, x in zip(names, xs):
             io.bind_input(n, "cuda", dev_id, np_types[x.dtype], list(x.shape), x.data_ptr())
-        io.bind_output("output", "cpu")
+        for on in out_names:
+            io.bind_output(on, "cpu")
         sess.run_with_iobinding(io)
-        return torch.from_numpy(io.copy_outputs_to_cpu()[0]).to(dev)
+        outs = [torch.from_numpy(a).to(dev) for a in io.copy_outputs_to_cpu()]
+        return outs[0] if len(outs) == 1 else tuple(outs)
 
     secs = time.time() - t + _warmup(run, example_inputs)
     opts = {"graph_optimization": graph_optimization, "conv_algo_search": conv_algo_search}
-    meta = {"onnx": path, "ort_optimized_onnx": optimized if os.path.isfile(optimized) else None}
+    meta = {
+        "onnx": path,
+        "ort_optimized_onnx": optimized if os.path.isfile(optimized) else None,
+        "ort_version": str(ort.__version__),
+        "device": dev,
+    }
+    if extract_mode is not None:
+        meta["extract_mode"] = extract_mode
     return Compiled("onnxruntime_gpu", opts, run, secs, artifact=path, source_model=model,
                     meta=meta)
 
@@ -853,6 +895,130 @@ def compile_tvm(model, example_inputs, schedule="fallback", fuse=None, opt_level
     return Compiled("tvm", opts, run, secs, source_model=model, meta=meta)
 
 
+def instrument_tvm(compiled_tvm, tap_call_specs, aux_kernel_names, example_inputs,
+                   *, verify_bitwise=True):
+    """Instrument an already-compiled TVM Relax program with lightweight boundary taps
+    and in-kernel TIR auxiliary error accumulators for runtime numerical certification."""
+    from dlclv.runtime_cert import instrument_tvm_program
+    return instrument_tvm_program(
+        compiled_tvm,
+        tap_call_specs,
+        aux_kernel_names,
+        example_inputs,
+        verify_bitwise=verify_bitwise,
+    )
+
+
+# --------------------------------------------------------------------------------------------
+# 7 mlir (IREE MLIR -> LLVMGPU/NVVM CUDA)
+# --------------------------------------------------------------------------------------------
+
+def compile_mlir(model, example_inputs, opt_level=3, target=None, opset=17, cache_dir=None):
+    """Compile a PyTorch model through the IREE MLIR CUDA pipeline:
+    PyTorch -> ONNX (opset 17) -> `iree-import-onnx` (MLIR `torch` dialect)
+    -> `iree-compile` (`linalg`/`gpu`/`nvvm` MLIR -> CUDA `.vmfb`) -> `iree.runtime` CUDA VM.
+    """
+    import shutil
+    import subprocess
+    import numpy as np
+    import iree.runtime as ireert
+
+    dev = _require_cuda(model, "mlir")
+    dev_id = dev.index if dev.index is not None else torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(dev_id)
+    cuda_target = target or f"sm_{props.major}{props.minor}"
+    opt_level = int(opt_level)
+
+    for tool in ("iree-import-onnx", "iree-compile"):
+        if shutil.which(tool) is None:
+            raise RuntimeError(f"IREE MLIR tool `{tool}` not found on PATH")
+
+    t = time.time()
+    onnx_path, names = export_onnx(model, example_inputs, opset=opset, out_dir=cache_dir)
+    out_d = cache_dir or os.path.dirname(onnx_path)
+    os.makedirs(out_d, exist_ok=True)
+    mlir_path = os.path.join(out_d, f"model_opset{opset}.mlir")
+    vmfb_path = os.path.join(out_d, f"model_{cuda_target}_O{opt_level}.vmfb")
+
+    if not os.path.isfile(mlir_path):
+        tmp_mlir = f"{mlir_path}.tmp.{os.getpid()}.{time.time_ns()}"
+        r1 = subprocess.run(
+            ["iree-import-onnx", onnx_path, "--opset-version", str(opset), "-o", tmp_mlir],
+            capture_output=True, text=True,
+        )
+        if r1.returncode != 0:
+            if os.path.exists(tmp_mlir):
+                os.remove(tmp_mlir)
+            raise RuntimeError(f"iree-import-onnx failed: {(r1.stderr or r1.stdout)[-600:]}")
+        os.replace(tmp_mlir, mlir_path)
+
+    if not os.path.isfile(vmfb_path):
+        tmp_vmfb = f"{vmfb_path}.tmp.{os.getpid()}.{time.time_ns()}"
+        r2 = subprocess.run(
+            [
+                "iree-compile", mlir_path,
+                "--iree-hal-target-device=cuda",
+                f"--iree-cuda-target={cuda_target}",
+                f"--iree-opt-level=O{opt_level}",
+                "-o", tmp_vmfb,
+            ],
+            capture_output=True, text=True,
+        )
+        if r2.returncode != 0:
+            if os.path.exists(tmp_vmfb):
+                os.remove(tmp_vmfb)
+            raise RuntimeError(f"iree-compile failed: {(r2.stderr or r2.stdout)[-600:]}")
+        os.replace(tmp_vmfb, vmfb_path)
+
+    driver = "cuda" if dev_id == 0 else f"cuda://{dev_id}"
+    vm_mod = ireert.load_vm_flatbuffer_file(vmfb_path, driver=driver)
+    fn = getattr(vm_mod, "main_graph", None)
+    if fn is None or not callable(fn):
+        cands = [getattr(vm_mod, n) for n in dir(vm_mod)
+                 if not n.startswith("_") and callable(getattr(vm_mod, n))]
+        if not cands:
+            raise RuntimeError("No callable entry function found in IREE VMFB module")
+        fn = cands[0]
+
+    def run(*inputs):
+        np_ins = [x.detach().cpu().contiguous().numpy() for x in inputs]
+        out = fn(*np_ins)
+        if isinstance(out, (tuple, list)):
+            res = [
+                torch.from_numpy(np.array(o.to_host() if hasattr(o, "to_host") else o, copy=True)).to(dev)
+                for o in out
+            ]
+            return res[0] if len(res) == 1 else tuple(res)
+        arr = np.array(out.to_host() if hasattr(out, "to_host") else out, copy=True)
+        return torch.from_numpy(arr).to(dev)
+
+    secs = time.time() - t + _warmup(run, example_inputs)
+
+    with open(vmfb_path, "rb") as f:
+        vmfb_sha256 = hashlib.sha256(f.read()).hexdigest()
+    try:
+        iree_ver = str(getattr(ireert, "__version__", None) or "")
+        if not iree_ver:
+            import importlib.metadata as _im
+            iree_ver = _im.version("iree-base-compiler")
+    except Exception:
+        iree_ver = "unknown"
+
+    opts = {"opt_level": opt_level, "cuda_target": cuda_target, "opset": int(opset)}
+    meta = {
+        "onnx": onnx_path,
+        "mlir_path": mlir_path,
+        "vmfb_path": vmfb_path,
+        "vmfb_sha256": vmfb_sha256,
+        "iree_version": iree_ver,
+        "cuda_target": cuda_target,
+        "opt_level": opt_level,
+        "device": dev,
+    }
+    return Compiled("mlir", opts, run, secs, artifact=vmfb_path, source_model=model, meta=meta)
+
+
 BACKENDS = {"eager": compile_eager, "torch_compile": compile_torch,
             "onnxruntime_gpu": compile_ort, "tensorrt": compile_tensorrt,
-            "triton": compile_triton, "tilelang": compile_tilelang, "tvm": compile_tvm}
+            "triton": compile_triton, "tilelang": compile_tilelang, "tvm": compile_tvm,
+            "mlir": compile_mlir}

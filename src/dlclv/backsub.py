@@ -40,6 +40,7 @@ for speed, with an explicit relative inflation `tau` at every accumulation step;
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import time
 from typing import Dict, List, Optional, Tuple
@@ -289,6 +290,9 @@ def _mat_spectral_norm(A):
         return 0.0
     G = (A.conj().transpose(-1, -2) @ A) if m >= n else (A @ A.conj().transpose(-1, -2))
     G = 0.5 * (G + G.conj().transpose(-1, -2))
+    if A.is_cuda and (min(m, n) >= 32 or G.dim() > 2):
+        lam_max = _certify_hermitian_lmax(G)
+        return math.sqrt(max(0.0, lam_max)) * (1.0 + 1e-11)
     lam_max = float(torch.linalg.eigvalsh(G).amax().item())
     frob = float(torch.linalg.norm(G, dim=(-2, -1)).amax().item())
     return math.sqrt(max(0.0, lam_max + 1e-11 * frob)) * (1.0 + 1e-11)
@@ -395,6 +399,1656 @@ def _conv_spectral_norm(W, a):
     return (s_grid + math.sqrt(lp2)) * (1.0 + 1e-11)
 
 
+def _conv_finite_matrix(W, a, in_shape, out_shape):
+    """Build the exact finite-size float64 linear operator `A` of shape `(N_out, N_in)` for
+    1D/2D convolution `conv(x, W)` with exact zero-padding, stride, dilation, and groups."""
+    torch = _torch()
+    F = torch.nn.functional
+    W = W.double()
+    nsp = W.dim() - 2
+    if nsp not in (1, 2) or len(in_shape) != nsp + 2 or int(in_shape[0]) != 1:
+        return None
+    N_in = int(np.prod(in_shape[1:]))
+    N_out = int(np.prod(out_shape[1:]))
+    pads = a["pads"]
+    b_p, e_p = tuple(int(x) for x in pads[:nsp]), tuple(int(x) for x in pads[nsp:])
+    stride = tuple(int(x) for x in a["stride"])
+    dil = tuple(int(x) for x in a["dilation"])
+    groups = int(a.get("groups", 1))
+    conv_fn = F.conv2d if nsp == 2 else F.conv1d
+    A = torch.empty((N_out, N_in), dtype=torch.float64, device=W.device)
+    chunk = 256
+    for s in range(0, N_in, chunk):
+        e = min(N_in, s + chunk)
+        bn = e - s
+        X = torch.zeros((bn, N_in), dtype=torch.float64, device=W.device)
+        X[torch.arange(bn, device=W.device), torch.arange(s, e, device=W.device)] = 1.0
+        X = X.reshape((bn,) + tuple(int(d) for d in in_shape[1:]))
+        if b_p != e_p:
+            pad_arg = []
+            for d in reversed(range(nsp)):
+                pad_arg.extend([b_p[d], e_p[d]])
+            X = F.pad(X, pad_arg)
+            Y = conv_fn(X, W, stride=stride, padding=0, dilation=dil, groups=groups)
+        else:
+            Y = conv_fn(X, W, stride=stride, padding=b_p, dilation=dil, groups=groups)
+        A[:, s:e] = Y.reshape(bn, N_out).T
+    return A
+
+
+def _conv_finite_spectral_norm(W, a, in_shape, out_shape, max_dim: Optional[int] = None):
+    """Exact float64 finite-grid L2 operator norm of 1D/2D convolution when spatial size is
+    compact (`max(N_in, N_out) <= max_dim`). Strictly removes infinite-grid torus looseness."""
+    if len(in_shape) < 3 or int(in_shape[0]) != 1:
+        return math.inf
+    N_in = int(np.prod(in_shape[1:]))
+    N_out = int(np.prod(out_shape[1:]))
+    lim = max_dim if max_dim is not None else (4096 if W.is_cuda else 512)
+    if N_in > lim or N_out > lim or N_in == 0 or N_out == 0:
+        return math.inf
+    A = _conv_finite_matrix(W, a, in_shape, out_shape)
+    if A is None:
+        return math.inf
+    return _mat_spectral_norm(A)
+
+
+def _power_lmax_estimate(S, *, iters: int = 10, v_init=None):
+    """Batched power iteration for the top eigenvalue of Hermitian PSD `S` of shape `(..., n, n)`.
+    Runs `iters` no-grad matvecs and returns `(rayleigh_vals, v)` where `rayleigh_vals = Re(v^* S v)`
+    is differentiable with respect to `S` (exact top-eigenvalue gradient via Hellmann-Feynman)."""
+    torch = _torch()
+    n = S.shape[-1]
+    batch_shp = S.shape[:-2]
+    is_cplx = S.is_complex()
+    if v_init is None:
+        idx = torch.arange(n, device=S.device, dtype=torch.float32)
+        v_re = torch.cos(1.37 * idx + 0.19) + 0.31 * torch.sin(2.91 * idx + 0.73)
+        if is_cplx:
+            v_im = torch.sin(1.73 * idx + 0.41) - 0.27 * torch.cos(2.33 * idx + 0.57)
+            v = torch.complex(v_re, v_im).to(S.dtype)
+        else:
+            v = v_re.to(S.dtype)
+        v = v.reshape((1,) * len(batch_shp) + (n, 1)).expand(*batch_shp, n, 1).contiguous()
+    else:
+        v = v_init.to(S.dtype)
+    with torch.no_grad():
+        S_det = S.detach()
+        v = v / v.norm(dim=-2, keepdim=True).clamp(min=1e-12)
+        for _ in range(iters):
+            w = S_det @ v
+            wn = w.norm(dim=-2, keepdim=True).clamp(min=1e-12)
+            v = w / wn
+    Sv = S @ v
+    rq = (v.conj() * Sv).sum(dim=(-2, -1)).real
+    return rq, v
+
+
+def _certify_hermitian_lmax(S) -> float:
+    """100% formally sound FP64 upper bound on `max_batch lambda_max(S)` for Hermitian PSD `S`
+    of shape `(..., n, n)` (float64 or complex128), certified by FP64 Cholesky `cand*I - S > 0`
+    (with exact CPU LAPACK `eigvalsh` fallback)."""
+    torch = _torch()
+    n = S.shape[-1]
+    S_fast = S.to(torch.complex64 if S.is_complex() else torch.float32)
+    _, v_fast = _power_lmax_estimate(S_fast, iters=18)
+    rq64, _ = _power_lmax_estimate(S, iters=4, v_init=v_fast)
+    est = float(rq64.max().item())
+    if not math.isfinite(est):
+        return math.inf
+    eye = torch.eye(n, dtype=S.dtype, device=S.device)
+    if S.dim() > 2:
+        eye = eye.reshape((1,) * (S.dim() - 2) + (n, n))
+    margin = 1.0 + max(1e-10, n * 1e-12)
+    for fac in (1.001, 1.005, 1.02, 1.08, 1.25, 2.0):
+        cand = max(est * fac, 1e-18)
+        A = cand * eye - S
+        A = 0.5 * (A + A.conj().transpose(-2, -1))
+        _, info = torch.linalg.cholesky_ex(A)
+        if not bool((info != 0).any()):
+            return cand * margin
+    lmax = float(torch.linalg.eigvalsh(S.cpu())[..., -1].max().item())
+    if not math.isfinite(lmax):
+        return math.inf
+    return max(0.0, lmax) * margin
+
+
+def _lipsdp_block_norm(
+    A_s,
+    A_1,
+    A_2,
+    *,
+    steps: int = 12,
+    n_channels: Optional[int] = None,
+    alpha_vec=None,
+    beta_vec=None,
+):
+    """Certified float64 upper bound on the L2 Lipschitz constant of a residual / 2-layer ReLU block:
+
+        B(x) = A_s x + A_2 phi(A_1 x),   phi_j slope-restricted in [alpha_j, beta_j] subseteq [0, 1]
+
+    combining:
+      0. Exact local sector folding:
+         - Fold alpha_j into A_s <- A_s + A_2 diag(alpha) A_1
+         - Drop dead/linear neurons (beta_j - alpha_j <= 0)
+         - Rescale A_2 <- A_2 diag(beta - alpha) so remaining nonlinearities lie in [0, 1]
+      1. Centered-ReLU skip cancellation:
+         ||A_s + 0.5 A_2 A_1||_2 + 0.5 ||A_2 D^{-1}||_2 ||D A_1||_2
+      2. Closed-form LipSDP-Neuron (Fazlyab et al., NeurIPS'19) via Schur complement:
+         L(t) = sqrt(lambda_max(A_s^T A_s + B^T (T - A_2^T A_2)^{-1} B)),
+         B = A_2^T A_s + 0.5 T A_1,   T = diag(t) > A_2^T A_2 (verified by FP64 Cholesky).
+
+    Returns `(best_lip, sig_A2_orig)` where both are certified float64 upper bounds.
+    """
+    torch = _torch()
+    A_s = A_s.double()
+    A_1 = A_1.double()
+    A_2 = A_2.double()
+    sig2_orig = _mat_spectral_norm(A_2)
+
+    # 0. Exact local sector folding: dead neurons dropped, active folded into A_s, unstable rescaled
+    if alpha_vec is not None or beta_vec is not None:
+        n_m = A_1.shape[0]
+        alp = (
+            torch.zeros(n_m, dtype=torch.float64, device=A_1.device)
+            if alpha_vec is None else alpha_vec.double().reshape(-1).clamp(0.0, 1.0)
+        )
+        bet = (
+            torch.ones(n_m, dtype=torch.float64, device=A_1.device)
+            if beta_vec is None else beta_vec.double().reshape(-1).clamp(0.0, 1.0)
+        )
+        bet = torch.maximum(bet, alp)
+        if bool((alp > 0).any()):
+            A_s = A_s + (A_2 * alp.unsqueeze(0)) @ A_1
+        span = bet - alp
+        keep = span > 1e-12
+        if not bool(keep.any()):
+            return _mat_spectral_norm(A_s) * (1.0 + 1e-10), sig2_orig
+        if not bool(keep.all()):
+            A_1 = A_1[keep]
+            A_2 = A_2[:, keep] * span[keep].unsqueeze(0)
+            n_channels = None  # spatial symmetry broken after pruning individual neurons
+        elif bool((span < 1.0 - 1e-12).any()):
+            A_2 = A_2 * span.unsqueeze(0)
+
+    n_out, n_in = A_s.shape
+    n_mid = A_1.shape[0]
+    sig2 = _mat_spectral_norm(A_2)
+    # 1. Centered-ReLU skip cancellation (exact for ALL D > 0)
+    M_lin = A_s + 0.5 * (A_2 @ A_1)
+    sig_lin = _mat_spectral_norm(M_lin)
+    r1 = A_1.norm(dim=1).clamp(min=1e-6)
+    r2 = A_2.norm(dim=0).clamp(min=1e-6)
+    best_lip = math.inf
+    for p_exp in (0.0, 0.5, 0.75):
+        if p_exp == 0.0:
+            s_nl = sig2 * _mat_spectral_norm(A_1)
+        else:
+            d = (r2 / r1).pow(p_exp).clamp(1e-4, 1e4)
+            s_nl = _mat_spectral_norm(A_2 / d.unsqueeze(0)) * _mat_spectral_norm(A_1 * d.unsqueeze(1))
+        cand = (sig_lin + 0.5 * s_nl) * (1.0 + 1e-10)
+        if cand < best_lip:
+            best_lip = cand
+
+    # 2. Exact LipSDP-Neuron Schur complement optimization (up to 8192 on GPU, 512 on CPU)
+    lim = 8192 if A_1.is_cuda else 512
+    if max(n_in, n_mid, n_out) > lim or steps <= 0:
+        return best_lip, sig2_orig
+
+    G2 = A_2.T @ A_2
+    Gs = A_s.T @ A_s
+    B0 = A_2.T @ A_s
+    # Guaranteed PD floor: t_min > lambda_max(A_2^T A_2)
+    t_floor = max(sig2 * sig2, 1e-8)
+
+    # Use channel-tied multipliers on large conv maps so optimization is fast & well-conditioned
+    if n_channels is not None and n_channels > 0 and n_mid % n_channels == 0 and n_mid > 256:
+        spatial = n_mid // n_channels
+        tie_ch = True
+        n_param = n_channels
+    else:
+        spatial = 1
+        tie_ch = False
+        n_param = n_mid
+
+    def _certify_t(t_vec):
+        M_mid = torch.diag(t_vec) - G2
+        M_mid = 0.5 * (M_mid + M_mid.T)
+        L_chol, info = torch.linalg.cholesky_ex(M_mid)
+        if int(info.item()) != 0:
+            return math.inf
+        B = B0 + 0.5 * (t_vec.unsqueeze(1) * A_1)
+        X = torch.cholesky_solve(B, L_chol)
+        S = Gs + B.T @ X
+        S = 0.5 * (S + S.T)
+        lmax = _certify_hermitian_lmax(S)
+        if not math.isfinite(lmax):
+            return math.inf
+        return math.sqrt(max(0.0, lmax))
+
+    # Diagonal preconditioner d = diag(G2) (handles wildly unequal channel scales on step 0!)
+    best_t_vec = None
+    with torch.no_grad():
+        d_g2 = G2.diagonal().clamp(min=1e-12)
+        if tie_ch:
+            d_g2 = d_g2.reshape(n_channels, spatial).max(dim=1).values.unsqueeze(1).expand(n_channels, spatial).reshape(n_mid)
+        inv_s = d_g2.rsqrt()
+        rho_g2 = _certify_hermitian_lmax(G2 * (inv_s.unsqueeze(1) * inv_s.unsqueeze(0)))
+        for mult in (1.12, 1.4, 2.2):
+            tv = d_g2 * (rho_g2 * mult)
+            c_lip = _certify_t(tv)
+            if c_lip < best_lip:
+                best_lip = c_lip
+                best_t_vec = tv
+        for mult in (1.2, 2.0, 4.0):
+            tv = torch.full((n_mid,), t_floor * mult, dtype=torch.float64, device=A_1.device)
+            c_lip = _certify_t(tv)
+            if c_lip < best_lip:
+                best_lip = c_lip
+                best_t_vec = tv
+
+    # Fast FP32 Adam with cosine LR decay on per-channel/per-neuron multipliers (certified in FP64!)
+    G2_f = G2.float()
+    Gs_f = Gs.float()
+    B0_f = B0.float()
+    A1_f = A_1.float()
+    init_t_p = (
+        d_g2.reshape(n_channels, spatial).mean(dim=1).float() * float(rho_g2 * 1.4)
+        if best_t_vec is None and tie_ch
+        else (
+            (d_g2 * (rho_g2 * 1.4)).float()
+            if best_t_vec is None
+            else (best_t_vec.reshape(n_channels, spatial).mean(dim=1).float() if tie_ch else best_t_vec.float())
+        )
+    )
+    log_tp = torch.log(init_t_p.clamp(min=1e-8)).clone().detach().requires_grad_(True)
+    best_log_tp = log_tp.detach().clone()
+    best_obj = math.inf
+    lr_max, lr_min = 0.35, 0.035
+    opt = torch.optim.Adam([log_tp], lr=lr_max)
+    v_pow = None
+    with torch.enable_grad():
+        for step in range(steps):
+            opt.zero_grad()
+            lr_cur = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * step / max(steps, 1)))
+            for pg in opt.param_groups:
+                pg["lr"] = min(pg["lr"], lr_cur)
+            t_p = torch.exp(log_tp.clamp(-14.0, 22.0))
+            t_vec_f = t_p.unsqueeze(1).expand(n_channels, spatial).reshape(n_mid) if tie_ch else t_p
+            M_mid = torch.diag(t_vec_f) - G2_f
+            M_mid = 0.5 * (M_mid + M_mid.T)
+            L_chol, info = torch.linalg.cholesky_ex(M_mid)
+            if int(info.item()) != 0:
+                with torch.no_grad():
+                    log_tp.copy_(0.5 * (log_tp + best_log_tp))
+                    for pg in opt.param_groups:
+                        pg["lr"] *= 0.5
+                continue
+            B = B0_f + 0.5 * (t_vec_f.unsqueeze(1) * A1_f)
+            X = torch.cholesky_solve(B, L_chol)
+            S = Gs_f + B.T @ X
+            S = 0.5 * (S + S.T)
+            lmax, v_pow = _power_lmax_estimate(S, iters=10 if v_pow is None else 5, v_init=v_pow)
+            val_f = float(lmax.detach().item())
+            if math.isfinite(val_f) and val_f < best_obj:
+                best_obj = val_f
+                best_log_tp = log_tp.detach().clone()
+            if step + 1 >= steps or not lmax.requires_grad:
+                break
+            (lmax / lmax.detach().clamp(min=1e-12)).backward()
+            opt.step()
+
+    # Final no-grad exact FP64 Cholesky certification of optimized multipliers
+    with torch.no_grad():
+        t_opt_p = torch.exp(best_log_tp.clamp(-14.0, 22.0)).double()
+        t_opt = t_opt_p.unsqueeze(1).expand(n_channels, spatial).reshape(n_mid) if tie_ch else t_opt_p
+        for pad in (1.0, 1.005, 1.02, 1.06, 1.15):
+            cert = _certify_t(t_opt * pad)
+            if math.isfinite(cert):
+                if cert < best_lip:
+                    best_lip = cert
+                break
+    return best_lip, sig2_orig
+
+
+def _polyphase_taps_2d(W, a, M: int):
+    """Build exact phase-aligned 2D polyphase tap dictionary `(qu, qv) -> matrix (Co, P*Ci)`
+    and its `(M, M//2+1, Co, P*Ci)` complex128 Fourier symbol using the shift convention
+    `y[n] = sum_{p,qu,qv} K_p[qu,qv] x_p[n + (qu, qv)]`, `W_hat(w) = sum K exp(+i (w_u qu + w_v qv))`.
+    """
+    torch = _torch()
+    W = W.double()
+    Co, Ci, kh, kw = W.shape
+    sH, sW = int(a["stride"][0]), int(a["stride"][1])
+    dH, dW = int(a["dilation"][0]), int(a["dilation"][1])
+    pH, pW = int(a["pads"][0]), int(a["pads"][1])
+    P = sH * sW
+    taps: Dict[Tuple[int, int], object] = {}
+    for u in range(kh):
+        r = -pH + dH * u
+        alpha = r % sH
+        qu = r // sH
+        for v in range(kw):
+            c = -pW + dW * v
+            beta = c % sW
+            qv = c // sW
+            p_idx = alpha * sW + beta
+            mat = taps.get((qu, qv))
+            if mat is None:
+                mat = torch.zeros((Co, P * Ci), dtype=torch.float64, device=W.device)
+                taps[(qu, qv)] = mat
+            mat[:, p_idx * Ci:(p_idx + 1) * Ci] += W[:, :, u, v]
+
+    grid = torch.zeros((Co, P * Ci, M, M), dtype=torch.float64, device=W.device)
+    for (qu, qv), mat in taps.items():
+        grid[:, :, (-qu) % M, (-qv) % M] += mat
+    # rfft2 gives exp(-i 2pi (k_u*(-qu) + k_v*(-qv))/M) = exp(+i (w_u*qu + w_v*qv))
+    H = torch.fft.rfft2(grid, s=(M, M), dim=(-2, -1), norm="backward")
+    # Flatten frequencies to (Nf, Co, P*Ci)
+    Nf = H.shape[2] * H.shape[3]
+    H_flat = H.permute(2, 3, 0, 1).reshape(Nf, Co, P * Ci).contiguous()
+    return taps, H_flat
+
+
+def _conv_cross_lag_err_2d(taps_a: Dict[Tuple[int, int], object],
+                           taps_b: Dict[Tuple[int, int], object],
+                           M: int) -> float:
+    """Exact O(1/M^2) bilinear convex-hull error bound on the 2D torus for the
+    trigonometric matrix polynomial `A(w)^* B(w) = sum_{p,q} K_{a,p}^T K_{b,q} e^{i w.(q-p)}`:
+
+        ||A(w)^* B(w) - L_cell(A^* B)(w)||_2 <= (h^2 / 8) * sum_{d != 0} (du^2 + dv^2) ||C_d||_2,
+
+    where `h = 2*pi / M` and `C_d = sum_{q - p = d} K_{a,p}^T K_{b,q}`.
+    """
+    lags: Dict[Tuple[int, int], object] = {}
+    for (pu, pv), ma in taps_a.items():
+        ma_t = ma.T
+        for (qu, qv), mb in taps_b.items():
+            d = (qu - pu, qv - pv)
+            if d == (0, 0):
+                continue
+            prod = ma_t @ mb
+            prev = lags.get(d)
+            lags[d] = prod if prev is None else (prev + prod)
+    if not lags:
+        return 0.0
+    c_h2 = ((2.0 * math.pi / M) ** 2) / 8.0
+    return c_h2 * sum((du * du + dv * dv) * _mat_spectral_norm(mat)
+                      for (du, dv), mat in lags.items())
+
+
+_GLOBAL_FOURIER_CACHE: Dict[tuple, Tuple[float, float]] = {}
+
+
+def _tensor_fp_key(t) -> Optional[tuple]:
+    if t is None:
+        return None
+    a = t.detach().cpu().contiguous().numpy()
+    return (tuple(a.shape), str(a.dtype), hashlib.sha1(a.tobytes()).hexdigest()[:16])
+
+
+def _conv_fourier_lipsdp(
+    W1,
+    a1,
+    W2,
+    a2,
+    *,
+    Ws=None,
+    a_s=None,
+    skip_is_id: bool = False,
+    M: Optional[int] = None,
+    steps: int = 16,
+):
+    """Exact 2D Fourier-domain LipSDP-Neuron for 2D conv residual / 2-layer ReLU blocks:
+
+        B(x) = P_out ( C_{Ws} x + C_{W2} P_mid relu(C_{W1} x) )
+
+    100% formally sound for finite zero-padded convolutions of ARBITRARY spatial size `(H, W)`
+    because `phi = P_mid relu(.)` is slope-restricted in `[0, 1]` at every pixel of Z^2, and
+    the O(1/M^2) bilinear convex-hull perturbation margin `(eps_x, eps_z)` certifies the LMI at
+    ALL continuous frequencies `w in [0, 2pi)^2` from the `M x M` rfft2 grid via FP64 Cholesky.
+
+    Supports stride-1 identity-skip blocks, stride-2 downsampling projection-skip blocks
+    (via shared polyphase alignment), and pure 2-conv blocks (`Ws=None, skip_is_id=False`).
+    Returns `(lip_bound, sig_W2)`.
+    """
+    torch = _torch()
+    if W1.dim() != 4 or W2.dim() != 4:
+        return math.inf, math.inf
+    if int(a1.get("groups", 1)) != 1 or int(a2.get("groups", 1)) != 1:
+        return math.inf, math.inf
+    if tuple(int(x) for x in a2["stride"]) != (1, 1):
+        return math.inf, math.inf
+    sH, sW = int(a1["stride"][0]), int(a1["stride"][1])
+    P = sH * sW
+    Cm, Ci = int(W1.shape[0]), int(W1.shape[1])
+    Co = int(W2.shape[0])
+    if int(W2.shape[1]) != Cm:
+        return math.inf, math.inf
+
+    if skip_is_id:
+        if P != 1 or Co != Ci:
+            return math.inf, math.inf
+    elif Ws is not None:
+        if Ws.dim() != 4 or int(a_s.get("groups", 1)) != 1:
+            return math.inf, math.inf
+        if tuple(int(x) for x in a_s["stride"]) != (sH, sW):
+            return math.inf, math.inf
+        if int(Ws.shape[0]) != Co or int(Ws.shape[1]) != Ci:
+            return math.inf, math.inf
+
+    max_c = max(Co, Cm, P * Ci)
+    if max_c > (1024 if W1.is_cuda else 256):
+        return math.inf, math.inf
+    if M is None:
+        if max_c <= 128:
+            M = 24
+        elif max_c <= 256:
+            M = 16
+        elif max_c <= 512:
+            M = 12
+        else:
+            M = 10
+    M = max(4, M + (M % 2))
+
+    taps1, H1 = _polyphase_taps_2d(W1, a1, M)     # (Nf, Cm, P*Ci)
+    taps2, H2 = _polyphase_taps_2d(W2, a2, M)     # (Nf, Co, Cm)
+    Nf = H1.shape[0]
+    dev = W1.device
+    c_h2 = ((2.0 * math.pi / M) ** 2) / 8.0
+
+    if skip_is_id:
+        Hs = torch.eye(Co, dtype=torch.complex128, device=dev).unsqueeze(0).expand(Nf, Co, Co).contiguous()
+        taps_s = {(0, 0): torch.eye(Co, dtype=torch.float64, device=dev)}
+    elif Ws is not None:
+        taps_s, Hs = _polyphase_taps_2d(Ws, a_s, M)
+    else:
+        Hs = torch.zeros((Nf, Co, P * Ci), dtype=torch.complex128, device=dev)
+        taps_s = {}
+
+    # Exact O(1/M^2) bilinear convex-hull errors on the 2D torus for Gram blocks
+    err_Gs = _conv_cross_lag_err_2d(taps_s, taps_s, M)
+    err_G2 = _conv_cross_lag_err_2d(taps2, taps2, M)
+    err_B0 = _conv_cross_lag_err_2d(taps2, taps_s, M)
+
+    # Precompute Gram blocks across all Nf frequencies (complex128)
+    H2H = H2.conj().transpose(-2, -1)             # (Nf, Cm, Co)
+    HsH = Hs.conj().transpose(-2, -1)             # (Nf, P*Ci, Co)
+    G2 = H2H @ H2                                 # (Nf, Cm, Cm)
+    Gs = HsH @ Hs                                 # (Nf, P*Ci, P*Ci)
+    B0 = H2H @ Hs                                 # (Nf, Cm, P*Ci)
+
+    sig2_sq_cert = _certify_hermitian_lmax(G2)
+    sig2_cert = math.sqrt(max(0.0, sig2_sq_cert) + err_G2) * (1.0 + 1e-11)
+
+    taps1_nz = [(qu * qu + qv * qv, mat) for (qu, qv), mat in taps1.items() if qu != 0 or qv != 0]
+    L_W1_h2 = c_h2 * sum(w_d * _mat_spectral_norm(mat) for w_d, mat in taps1_nz)
+
+    eye_m = torch.eye(Cm, dtype=torch.complex128, device=dev).unsqueeze(0)
+    eye_in = torch.eye(P * Ci, dtype=torch.complex128, device=dev).unsqueeze(0)
+
+    def _weyl_eps(t_vec, *, uniform_val: Optional[float] = None):
+        # Exact O(1/M^2) bilinear convex-hull error on T H1(w)
+        if not taps1_nz:
+            d_tw1 = 0.0
+        elif uniform_val is not None:
+            d_tw1 = uniform_val * L_W1_h2
+        else:
+            t_col = t_vec.unsqueeze(1)
+            d_tw1 = c_h2 * sum(w_d * _mat_spectral_norm(t_col * mat) for w_d, mat in taps1_nz)
+        delta_12 = err_B0 + 0.5 * d_tw1
+        if delta_12 <= 0.0:
+            return err_Gs, err_G2
+        alpha0 = math.sqrt(delta_12 / max(err_G2, 1e-12))
+        eps_x = err_Gs + alpha0 * delta_12
+        eps_z = err_G2 + delta_12 / max(alpha0, 1e-12)
+        return eps_x, eps_z
+
+    def _certify_t(t_vec, *, uniform_val: Optional[float] = None):
+        eps_x, eps_z = _weyl_eps(t_vec, uniform_val=uniform_val)
+        T_diag = torch.diag(t_vec.to(torch.complex128)).unsqueeze(0)
+        M_mid = T_diag - G2 - eps_z * eye_m
+        M_mid = 0.5 * (M_mid + M_mid.conj().transpose(-2, -1))
+        L_chol, info = torch.linalg.cholesky_ex(M_mid)
+        if bool((info != 0).any()):
+            return math.inf
+        B = B0 + 0.5 * (t_vec.to(torch.complex128).reshape(1, Cm, 1) * H1)
+        X = torch.cholesky_solve(B, L_chol)
+        S = Gs + eps_x * eye_in + B.conj().transpose(-2, -1) @ X
+        S = 0.5 * (S + S.conj().transpose(-2, -1))
+        lmax = _certify_hermitian_lmax(S)
+        if not math.isfinite(lmax):
+            return math.inf
+        return math.sqrt(max(0.0, lmax))
+
+    # Diagonal-preconditioned + scalar grid search for initial t_vec
+    t_base = max(sig2_sq_cert + err_G2, 1e-6)
+    best_lip = math.inf
+    best_t_vec = None
+    best_uval = None
+    with torch.no_grad():
+        d_c = G2.diagonal(dim1=-2, dim2=-1).real.max(dim=0).values.clamp(min=1e-8)
+        inv_sc = d_c.rsqrt()
+        rho_c = _certify_hermitian_lmax(G2 * (inv_sc.reshape(1, Cm, 1) * inv_sc.reshape(1, 1, Cm)))
+        for mult in (1.15, 1.5, 2.5):
+            tv = d_c * (rho_c * mult) + 2.0 * err_G2
+            c_lip = _certify_t(tv)
+            if c_lip < best_lip:
+                best_lip = c_lip
+                best_t_vec = tv
+                best_uval = None
+        for mult in (1.15, 1.8, 3.5, 8.0):
+            uval = t_base * mult
+            tv = torch.full((Cm,), uval, dtype=torch.float64, device=dev)
+            c_lip = _certify_t(tv, uniform_val=uval)
+            if c_lip < best_lip:
+                best_lip = c_lip
+                best_t_vec = tv
+                best_uval = uval
+
+    if best_t_vec is None or steps <= 0:
+        return best_lip, sig2_cert
+
+    # Ultra-fast complex64 Adam with cosine LR decay + batched power-iteration Rayleigh objective
+    # (100% certified in FP64 complex128 Cholesky after optimization!)
+    with torch.no_grad():
+        eps_x0, eps_z0 = _weyl_eps(best_t_vec, uniform_val=best_uval)
+    G2_c = G2.to(torch.complex64)
+    Gs_c = Gs.to(torch.complex64)
+    B0_c = B0.to(torch.complex64)
+    H1_c = H1.to(torch.complex64)
+    eye_m_c = eye_m.to(torch.complex64)
+    eye_in_c = eye_in.to(torch.complex64)
+
+    log_t = torch.log(best_t_vec.clamp(min=1e-8)).float().clone().detach().requires_grad_(True)
+    best_log_t = log_t.detach().clone()
+    best_obj = math.inf
+    lr_max, lr_min = 0.35, 0.035
+    opt = torch.optim.Adam([log_t], lr=lr_max)
+    v_pow = None
+
+    with torch.enable_grad():
+        for step in range(steps):
+            opt.zero_grad()
+            lr_cur = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * step / max(steps, 1)))
+            for pg in opt.param_groups:
+                pg["lr"] = min(pg["lr"], lr_cur)
+            t_vec = torch.exp(log_t.clamp(-14.0, 22.0))
+            T_diag = torch.diag(t_vec.to(torch.complex64)).unsqueeze(0)
+            M_mid = T_diag - G2_c - float(eps_z0) * eye_m_c
+            M_mid = 0.5 * (M_mid + M_mid.conj().transpose(-2, -1))
+            L_chol, info = torch.linalg.cholesky_ex(M_mid)
+            if bool((info != 0).any()):
+                with torch.no_grad():
+                    log_t.copy_(0.5 * (log_t + best_log_t))
+                    for pg in opt.param_groups:
+                        pg["lr"] *= 0.5
+                continue
+            B = B0_c + 0.5 * (t_vec.to(torch.complex64).reshape(1, Cm, 1) * H1_c)
+            X = torch.cholesky_solve(B, L_chol)
+            S = Gs_c + float(eps_x0) * eye_in_c + B.conj().transpose(-2, -1) @ X
+            S = 0.5 * (S + S.conj().transpose(-2, -1))
+            lmax_all, v_pow = _power_lmax_estimate(S, iters=10 if v_pow is None else 5, v_init=v_pow)
+            lmax_peak = lmax_all.max()
+            val_f = float(lmax_peak.detach().item())
+            if math.isfinite(val_f) and val_f < best_obj:
+                best_obj = val_f
+                best_log_t = log_t.detach().clone()
+            if step + 1 >= steps or not lmax_peak.requires_grad:
+                break
+            (lmax_peak / lmax_peak.detach().clamp(min=1e-12)).backward()
+            opt.step()
+
+    # Final no-grad exact FP64 continuous-torus Cholesky certification
+    with torch.no_grad():
+        t_opt = torch.exp(best_log_t.clamp(-14.0, 22.0)).double()
+        for pad in (1.0, 1.01, 1.04, 1.12, 1.25):
+            cert = _certify_t(t_opt * pad)
+            if math.isfinite(cert):
+                if cert < best_lip:
+                    best_lip = cert
+                break
+    return best_lip, sig2_cert
+
+
+def _conv_fourier_chained_lipsdp(
+    W1, a1, W2, a2, Ws1, a_s1, skip1_id,
+    W3, a3, W4, a4,
+    *,
+    M: Optional[int] = None,
+    steps: int = 12,
+):
+    """Exact 2-block (3-ReLU) chained 2D Fourier-domain LipSDP for a full ResNet stage:
+
+        y1 = Ws1 x + W2 relu(W1 x),
+        z2 = relu(y1),
+        y2 = z2 + W4 relu(W3 z2).
+
+    Captures inter-block singular-vector misalignment between Block 1 and Block 2 on
+    arbitrary spatial sizes `(H, W)` with exact O(1/M^2) continuous-torus certification.
+    """
+    torch = _torch()
+    if any(w.dim() != 4 for w in (W1, W2, W3, W4)):
+        return math.inf
+    if any(int(aa.get("groups", 1)) != 1 for aa in (a1, a2, a3, a4)):
+        return math.inf
+    if any(tuple(int(x) for x in aa["stride"]) != (1, 1) for aa in (a2, a3, a4)):
+        return math.inf
+    sH, sW = int(a1["stride"][0]), int(a1["stride"][1])
+    P = sH * sW
+    C1, Ci = int(W1.shape[0]), int(W1.shape[1])
+    C2 = int(W2.shape[0])
+    C3 = int(W3.shape[0])
+    if int(W2.shape[1]) != C1 or int(W3.shape[1]) != C2 or int(W4.shape[1]) != C3 or int(W4.shape[0]) != C2:
+        return math.inf
+    if skip1_id:
+        if P != 1 or C2 != Ci:
+            return math.inf
+    elif Ws1 is not None:
+        if Ws1.dim() != 4 or int(a_s1.get("groups", 1)) != 1 or tuple(int(x) for x in a_s1["stride"]) != (sH, sW):
+            return math.inf
+        if int(Ws1.shape[0]) != C2 or int(Ws1.shape[1]) != Ci:
+            return math.inf
+    else:
+        return math.inf
+
+    Ctot = C1 + C2 + C3
+    # Keep batched 3C x 3C complex128 Cholesky fast on GPU/CPU
+    lim_c = 768 if W1.is_cuda else 192
+    if Ctot > lim_c:
+        return math.inf
+    if M is None:
+        if Ctot <= 256:
+            M = 24 if W1.is_cuda else 16
+        elif Ctot <= 384:
+            M = 18 if W1.is_cuda else 12
+        else:
+            M = 12
+    M = max(4, M + (M % 2))
+    c_h2 = ((2.0 * math.pi / M) ** 2) / 8.0
+
+    t1, H1 = _polyphase_taps_2d(W1, a1, M)
+    t2, H2 = _polyphase_taps_2d(W2, a2, M)
+    t3, H3 = _polyphase_taps_2d(W3, a3, M)
+    t4, H4 = _polyphase_taps_2d(W4, a4, M)
+    Nf = H1.shape[0]
+    dev = W1.device
+    C_in = P * Ci
+
+    if skip1_id:
+        Hs1 = torch.eye(C2, dtype=torch.complex128, device=dev).unsqueeze(0).expand(Nf, C2, C2).contiguous()
+        t_s1_nz = []
+    else:
+        ts1, Hs1 = _polyphase_taps_2d(Ws1, a_s1, M)
+        t_s1_nz = [(qu * qu + qv * qv, mat) for (qu, qv), mat in ts1.items() if qu != 0 or qv != 0]
+
+    # Assemble block symbols: Ax (Nf, Ctot, C_in), Az (Nf, Ctot, Ctot), Cz (Nf, C2, Ctot)
+    Ax = torch.zeros((Nf, Ctot, C_in), dtype=torch.complex128, device=dev)
+    Ax[:, :C1, :] = H1
+    Ax[:, C1:C1 + C2, :] = Hs1
+
+    Az = torch.zeros((Nf, Ctot, Ctot), dtype=torch.complex128, device=dev)
+    Az[:, C1:C1 + C2, :C1] = H2
+    Az[:, C1 + C2:, C1:C1 + C2] = H3
+
+    Cz = torch.zeros((Nf, C2, Ctot), dtype=torch.complex128, device=dev)
+    Cz[:, :, C1:C1 + C2] = torch.eye(C2, dtype=torch.complex128, device=dev).unsqueeze(0)
+    Cz[:, :, C1 + C2:] = H4
+    G_cz = Cz.conj().transpose(-2, -1) @ Cz
+
+    t1_nz = [(qu * qu + qv * qv, mat) for (qu, qv), mat in t1.items() if qu != 0 or qv != 0]
+    t2_nz = [(qu * qu + qv * qv, mat) for (qu, qv), mat in t2.items() if qu != 0 or qv != 0]
+    t3_nz = [(qu * qu + qv * qv, mat) for (qu, qv), mat in t3.items() if qu != 0 or qv != 0]
+    t4_nz = [(qu * qu + qv * qv, mat) for (qu, qv), mat in t4.items() if qu != 0 or qv != 0]
+
+    err_H4 = c_h2 * sum(w_d * _mat_spectral_norm(mat) for w_d, mat in t4_nz)
+    err_G4 = _conv_cross_lag_err_2d(t4, t4, M)
+    d_CzCz = err_H4 + err_G4
+
+    L1_h2 = c_h2 * sum(w_d * _mat_spectral_norm(mat) for w_d, mat in t1_nz)
+    Ls1_h2 = c_h2 * sum(w_d * _mat_spectral_norm(mat) for w_d, mat in t_s1_nz)
+    L2_h2 = c_h2 * sum(w_d * _mat_spectral_norm(mat) for w_d, mat in t2_nz)
+    L3_h2 = c_h2 * sum(w_d * _mat_spectral_norm(mat) for w_d, mat in t3_nz)
+
+    sig2 = math.sqrt(max(0.0, _certify_hermitian_lmax(H2.conj().transpose(-2, -1) @ H2)))
+    sig3 = math.sqrt(max(0.0, _certify_hermitian_lmax(H3.conj().transpose(-2, -1) @ H3)))
+    bar_W4 = math.sqrt(max(0.0, _certify_hermitian_lmax(H4.conj().transpose(-2, -1) @ H4)) + err_G4)
+    eye_tot = torch.eye(Ctot, dtype=torch.complex128, device=dev).unsqueeze(0)
+    eye_in = torch.eye(C_in, dtype=torch.complex128, device=dev).unsqueeze(0)
+
+    def _weyl_eps(t_vec, *, scalars: Optional[Tuple[float, float, float]] = None):
+        if scalars is not None:
+            s1, s2, s3 = scalars
+            e_x1 = 0.5 * s1 * L1_h2
+            e_x2 = 0.5 * s2 * Ls1_h2
+            e_12 = 0.5 * s2 * L2_h2
+            e_23 = 0.5 * s3 * L3_h2 + err_H4
+            sc1, sc2, sc3 = s1, s2, s3
+        else:
+            t1_v = t_vec[:C1]
+            t2_v = t_vec[C1:C1 + C2]
+            t3_v = t_vec[C1 + C2:]
+            e_x1 = 0.5 * c_h2 * sum(w_d * _mat_spectral_norm(t1_v.unsqueeze(1) * mat) for w_d, mat in t1_nz)
+            e_x2 = 0.5 * c_h2 * sum(w_d * _mat_spectral_norm(t2_v.unsqueeze(1) * mat) for w_d, mat in t_s1_nz)
+            e_12 = 0.5 * c_h2 * sum(w_d * _mat_spectral_norm(t2_v.unsqueeze(1) * mat) for w_d, mat in t2_nz)
+            e_23 = 0.5 * c_h2 * sum(w_d * _mat_spectral_norm(t3_v.unsqueeze(1) * mat) for w_d, mat in t3_nz) + err_H4
+            sc1 = max(float(t1_v.min().item()), 1e-6)
+            sc2 = max(float(t2_v.min().item()), 1e-6)
+            sc3 = max(float(t3_v.min().item()), 1e-6)
+        # Exact block-scaled AM-GM: 2 e ||a|| ||b|| <= (e*r) ||a||^2 + (e/r) ||b||^2
+        # Match each block's diagonal scale so large s1 never poisons small s3!
+        b12 = math.sqrt(max(sc1 / max(sc2, 1e-12), 1e-6))
+        b23 = math.sqrt(max(sc2 / max(sc3, 1e-12), 1e-6))
+        a1_s = max(5.0 * e_x1 / max(sc1, 1e-12), 1e-6)
+        a2_s = max(5.0 * e_x2 / max(sc2, 1e-12), 1e-6)
+        eps_x = (a1_s * e_x1 if e_x1 > 0 else 0.0) + (a2_s * e_x2 if e_x2 > 0 else 0.0)
+        eps_z1 = (e_x1 / a1_s if e_x1 > 0 else 0.0) + b12 * e_12
+        eps_z2 = (e_x2 / a2_s if e_x2 > 0 else 0.0) + (e_12 / b12) + b23 * e_23
+        eps_z3 = err_G4 + (e_23 / b23)
+        eps_z_vec = torch.cat([
+            torch.full((C1,), eps_z1, dtype=torch.float64, device=dev),
+            torch.full((C2,), eps_z2, dtype=torch.float64, device=dev),
+            torch.full((C3,), eps_z3, dtype=torch.float64, device=dev),
+        ])
+        return eps_x, eps_z_vec
+
+    def _certify_t(t_vec, *, scalars: Optional[Tuple[float, float, float]] = None):
+        eps_x, eps_z_vec = _weyl_eps(t_vec, scalars=scalars)
+        tc = t_vec.to(torch.complex128)
+        TAz = tc.reshape(1, Ctot, 1) * Az
+        Q = torch.diag((t_vec - eps_z_vec).to(torch.complex128)).unsqueeze(0) - 0.5 * (TAz + TAz.conj().transpose(-2, -1)) - G_cz
+        Q = 0.5 * (Q + Q.conj().transpose(-2, -1))
+        L_chol, info = torch.linalg.cholesky_ex(Q)
+        if bool((info != 0).any()):
+            return math.inf
+        B = 0.5 * (tc.reshape(1, Ctot, 1) * Ax)
+        X = torch.cholesky_solve(B, L_chol)
+        S = eps_x * eye_in + B.conj().transpose(-2, -1) @ X
+        S = 0.5 * (S + S.conj().transpose(-2, -1))
+        lmax = _certify_hermitian_lmax(S)
+        if not math.isfinite(lmax):
+            return math.inf
+        return math.sqrt(max(0.0, lmax))
+
+    # (1) 2D Fourier Backward ECLIPSE warm-start: pull M_out = I_{C2} back through Block 2
+    # then post-ReLU + Block 1 in complex64 to discover optimal per-channel multipliers (t1, t2, t3).
+    best_lip = math.inf
+    best_t_vec = None
+    best_scalars = None
+    if steps > 0:
+        try:
+            H1_e = H1.to(torch.complex64)
+            H2_e = H2.to(torch.complex64)
+            Hs1_e = Hs1.to(torch.complex64)
+            H3_e = H3.to(torch.complex64)
+            H4_e = H4.to(torch.complex64)
+            eye2_e = torch.eye(C2, dtype=torch.complex64, device=dev).unsqueeze(0)
+            G4_e = H4_e.conj().transpose(-2, -1) @ H4_e
+            d4_e = G4_e.diagonal(dim1=-2, dim2=-1).real.max(dim=0).values.clamp(min=1e-6)
+            inv4_e = d4_e.rsqrt()
+            rho4_e = float(_power_lmax_estimate(
+                G4_e * (inv4_e.reshape(1, C3, 1) * inv4_e.reshape(1, 1, C3)), iters=12
+            )[0].max().item())
+            t3_0 = (d4_e * max(rho4_e * 1.4, 1.0)).clamp(min=1e-4)
+            lt3 = torch.log(t3_0).clone().detach().requires_grad_(True)
+            best_lt3 = lt3.detach().clone()
+            best_m2_obj = math.inf
+            opt3 = torch.optim.Adam([lt3], lr=0.30)
+            v3 = None
+            ec_steps = min(max(steps, 12), 28) if W1.is_cuda else min(steps, 8)
+            with torch.enable_grad():
+                for stp in range(ec_steps):
+                    opt3.zero_grad()
+                    t3v = torch.exp(lt3.clamp(-10.0, 18.0))
+                    t3c = t3v.to(torch.complex64)
+                    N3 = torch.diag(t3c).unsqueeze(0) - G4_e
+                    N3 = 0.5 * (N3 + N3.conj().transpose(-2, -1))
+                    L3c, i3 = torch.linalg.cholesky_ex(N3)
+                    if bool((i3 != 0).any()):
+                        with torch.no_grad():
+                            lt3.copy_(0.5 * (lt3 + best_lt3))
+                            for pg in opt3.param_groups:
+                                pg["lr"] *= 0.5
+                        continue
+                    B3 = H4_e.conj().transpose(-2, -1) + 0.5 * (t3c.reshape(1, C3, 1) * H3_e)
+                    X3 = torch.linalg.solve_triangular(L3c, B3, upper=False)
+                    M2_e = eye2_e + X3.conj().transpose(-2, -1) @ X3
+                    M2_e = 0.5 * (M2_e + M2_e.conj().transpose(-2, -1))
+                    lm2, v3 = _power_lmax_estimate(M2_e, iters=8 if v3 is None else 4, v_init=v3)
+                    pk2 = lm2.max()
+                    vf2 = float(pk2.detach().item())
+                    if math.isfinite(vf2) and vf2 < best_m2_obj:
+                        best_m2_obj = vf2
+                        best_lt3 = lt3.detach().clone()
+                    if stp + 1 >= ec_steps or not pk2.requires_grad:
+                        break
+                    (pk2 / pk2.detach().clamp(min=1e-12)).backward()
+                    opt3.step()
+
+            # Compute certified M2_e from best_lt3 and pull back through post-ReLU + Block 1
+            with torch.no_grad():
+                t3_ec = torch.exp(best_lt3.clamp(-10.0, 18.0)) * 1.05
+                t3c = t3_ec.to(torch.complex64)
+                N3 = torch.diag(t3c).unsqueeze(0) - G4_e
+                N3 = 0.5 * (N3 + N3.conj().transpose(-2, -1))
+                L3c, i3 = torch.linalg.cholesky_ex(N3)
+                if not bool((i3 != 0).any()):
+                    B3 = H4_e.conj().transpose(-2, -1) + 0.5 * (t3c.reshape(1, C3, 1) * H3_e)
+                    X3 = torch.linalg.solve_triangular(L3c, B3, upper=False)
+                    M2_e = eye2_e + X3.conj().transpose(-2, -1) @ X3
+                    M2_e = 0.5 * (M2_e + M2_e.conj().transpose(-2, -1))
+                    d2_e = M2_e.diagonal(dim1=-2, dim2=-1).real.max(dim=0).values.clamp(min=1e-6)
+                    inv2_e = d2_e.rsqrt()
+                    rho2_e = float(_power_lmax_estimate(
+                        M2_e * (inv2_e.reshape(1, C2, 1) * inv2_e.reshape(1, 1, C2)), iters=12
+                    )[0].max().item())
+                    t2_0 = (d2_e * max(rho2_e * 1.5, 1.0)).clamp(min=1e-4)
+                    Nr0 = torch.diag(t2_0.to(torch.complex64)).unsqueeze(0) - M2_e
+                    Lr0, ir0 = torch.linalg.cholesky_ex(0.5 * (Nr0 + Nr0.conj().transpose(-2, -1)))
+                    if not bool((ir0 != 0).any()):
+                        Xr0 = torch.linalg.solve_triangular(
+                            Lr0, torch.diag((0.5 * t2_0).to(torch.complex64)).unsqueeze(0).expand(Nf, C2, C2),
+                            upper=False,
+                        )
+                        U20 = Xr0 @ H2_e
+                        G20 = U20.conj().transpose(-2, -1) @ U20
+                        d1_e = G20.diagonal(dim1=-2, dim2=-1).real.max(dim=0).values.clamp(min=1e-6)
+                        inv1_e = d1_e.rsqrt()
+                        rho1_e = float(_power_lmax_estimate(
+                            G20 * (inv1_e.reshape(1, C1, 1) * inv1_e.reshape(1, 1, C1)), iters=12
+                        )[0].max().item())
+                        t1_0 = (d1_e * max(rho1_e * 1.5, 1.0)).clamp(min=1e-4)
+                        lt2 = torch.log(t2_0).clone().detach().requires_grad_(True)
+                        lt1 = torch.log(t1_0).clone().detach().requires_grad_(True)
+                        best_lt2, best_lt1 = lt2.detach().clone(), lt1.detach().clone()
+                        best_m0_obj = math.inf
+                        opt12 = torch.optim.Adam([lt2, lt1], lr=0.28)
+                        v0 = None
+                        with torch.enable_grad():
+                            for stp in range(ec_steps):
+                                opt12.zero_grad()
+                                t2v = torch.exp(lt2.clamp(-10.0, 20.0))
+                                t1v = torch.exp(lt1.clamp(-10.0, 20.0))
+                                t2c = t2v.to(torch.complex64)
+                                t1c = t1v.to(torch.complex64)
+                                Nr = torch.diag(t2c).unsqueeze(0) - M2_e
+                                Nr = 0.5 * (Nr + Nr.conj().transpose(-2, -1))
+                                Lr, ir = torch.linalg.cholesky_ex(Nr)
+                                if bool((ir != 0).any()):
+                                    with torch.no_grad():
+                                        lt2.copy_(0.5 * (lt2 + best_lt2))
+                                        for pg in opt12.param_groups:
+                                            pg["lr"] *= 0.5
+                                    continue
+                                Xr = torch.linalg.solve_triangular(
+                                    Lr, torch.diag(0.5 * t2c).unsqueeze(0).expand(Nf, C2, C2), upper=False
+                                )
+                                U2 = Xr @ H2_e
+                                Us = Xr @ Hs1_e
+                                G2_e = U2.conj().transpose(-2, -1) @ U2
+                                Nb = torch.diag(t1c).unsqueeze(0) - G2_e
+                                Nb = 0.5 * (Nb + Nb.conj().transpose(-2, -1))
+                                Lb, ib = torch.linalg.cholesky_ex(Nb)
+                                if bool((ib != 0).any()):
+                                    with torch.no_grad():
+                                        lt1.copy_(0.5 * (lt1 + best_lt1))
+                                        lt2.copy_(0.5 * (lt2 + best_lt2))
+                                        for pg in opt12.param_groups:
+                                            pg["lr"] *= 0.5
+                                    continue
+                                B1 = U2.conj().transpose(-2, -1) @ Us + 0.5 * (t1c.reshape(1, C1, 1) * H1_e)
+                                X1 = torch.linalg.solve_triangular(Lb, B1, upper=False)
+                                M0_e = Us.conj().transpose(-2, -1) @ Us + X1.conj().transpose(-2, -1) @ X1
+                                M0_e = 0.5 * (M0_e + M0_e.conj().transpose(-2, -1))
+                                lm0, v0 = _power_lmax_estimate(M0_e, iters=8 if v0 is None else 4, v_init=v0)
+                                pk0 = lm0.max()
+                                vf0 = float(pk0.detach().item())
+                                if math.isfinite(vf0) and vf0 < best_m0_obj:
+                                    best_m0_obj = vf0
+                                    best_lt2 = lt2.detach().clone()
+                                    best_lt1 = lt1.detach().clone()
+                                if stp + 1 >= ec_steps or not pk0.requires_grad:
+                                    break
+                                (pk0 / pk0.detach().clamp(min=1e-12)).backward()
+                                opt12.step()
+
+                        t_ec = torch.cat([
+                            torch.exp(best_lt1.clamp(-10.0, 20.0)).double(),
+                            torch.exp(best_lt2.clamp(-10.0, 20.0)).double(),
+                            t3_ec.double(),
+                        ])
+                        for pad_ec in (1.05, 1.15, 1.35, 1.8):
+                            c_ec = _certify_t(t_ec * pad_ec)
+                            if math.isfinite(c_ec):
+                                if c_ec < best_lip:
+                                    best_lip = c_ec
+                                    best_t_vec = t_ec * pad_ec
+                                    best_scalars = None
+                                break
+        except RuntimeError:
+            pass
+
+    # (2) Fallback / comparison: strictly PD initial (s1, s2, s3) via block-triangular dominance
+    with torch.no_grad():
+        for m3 in (1.5, 2.8, 5.0):
+            s3 = max(bar_W4 * bar_W4, 1.0) * m3
+            q3_margin = max(s3 - bar_W4 * bar_W4 - d_CzCz, 0.25 * s3)
+            for m2 in (1.6, 3.0):
+                s2 = (1.2 + bar_W4 + (0.25 * s3 * s3 * sig3 * sig3) / max(q3_margin, 1e-3)) * m2
+                q2_margin = max(0.3 * s2, 1e-3)
+                for m1 in (1.6, 3.2):
+                    s1 = max(1.0, (0.25 * s2 * s2 * sig2 * sig2) / q2_margin) * m1
+                    tv = torch.cat([
+                        torch.full((C1,), s1, dtype=torch.float64, device=dev),
+                        torch.full((C2,), s2, dtype=torch.float64, device=dev),
+                        torch.full((C3,), s3, dtype=torch.float64, device=dev),
+                    ])
+                    c_lip = _certify_t(tv, scalars=(s1, s2, s3))
+                    if c_lip < best_lip:
+                        best_lip = c_lip
+                        best_t_vec = tv
+                        best_scalars = (s1, s2, s3)
+
+    if best_t_vec is None or steps <= 0 or Ctot > (768 if W1.is_cuda else 192):
+        return best_lip
+
+    # (3) End-to-end joint complex64 per-channel Adam refinement with cosine LR
+    with torch.no_grad():
+        eps_x0, eps_z0_vec = _weyl_eps(best_t_vec, scalars=best_scalars)
+    Ax_c = Ax.to(torch.complex64)
+    Az_c = Az.to(torch.complex64)
+    G_cz_c = G_cz.to(torch.complex64)
+    eps_z0_c = eps_z0_vec.to(torch.complex64)
+    eye_in_c = eye_in.to(torch.complex64)
+
+    log_t = torch.log(best_t_vec.clamp(min=1e-6)).float().clone().detach().requires_grad_(True)
+    best_log_t = log_t.detach().clone()
+    best_obj = math.inf
+    lr_max, lr_min = 0.22, 0.025
+    opt = torch.optim.Adam([log_t], lr=lr_max)
+    v_pow = None
+    with torch.enable_grad():
+        for step in range(steps):
+            opt.zero_grad()
+            lr_cur = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * step / max(steps, 1)))
+            for pg in opt.param_groups:
+                pg["lr"] = min(pg["lr"], lr_cur)
+            tv = torch.exp(log_t.clamp(-12.0, 20.0))
+            tc = tv.to(torch.complex64)
+            TAz = tc.reshape(1, Ctot, 1) * Az_c
+            Q = torch.diag(tc - eps_z0_c).unsqueeze(0) - 0.5 * (TAz + TAz.conj().transpose(-2, -1)) - G_cz_c
+            Q = 0.5 * (Q + Q.conj().transpose(-2, -1))
+            L_chol, info = torch.linalg.cholesky_ex(Q)
+            if bool((info != 0).any()):
+                with torch.no_grad():
+                    log_t.copy_(0.5 * (log_t + best_log_t))
+                    for pg in opt.param_groups:
+                        pg["lr"] *= 0.5
+                continue
+            B = 0.5 * (tc.reshape(1, Ctot, 1) * Ax_c)
+            X = torch.cholesky_solve(B, L_chol)
+            S = float(eps_x0) * eye_in_c + B.conj().transpose(-2, -1) @ X
+            S = 0.5 * (S + S.conj().transpose(-2, -1))
+            lmax_all, v_pow = _power_lmax_estimate(S, iters=10 if v_pow is None else 5, v_init=v_pow)
+            lmax_peak = lmax_all.max()
+            val_f = float(lmax_peak.detach().item())
+            if math.isfinite(val_f) and val_f < best_obj:
+                best_obj = val_f
+                best_log_t = log_t.detach().clone()
+            if step + 1 >= steps or not lmax_peak.requires_grad:
+                break
+            (lmax_peak / lmax_peak.detach().clamp(min=1e-12)).backward()
+            opt.step()
+
+    with torch.no_grad():
+        t_opt = torch.exp(best_log_t.clamp(-12.0, 20.0)).double()
+        for pad in (1.0, 1.02, 1.08, 1.20):
+            cert = _certify_t(t_opt * pad)
+            if math.isfinite(cert):
+                if cert < best_lip:
+                    best_lip = cert
+                break
+    return best_lip
+
+
+def _conv_fourier_diag_scaled_2blk(
+    W1, a1, W2, a2, Ws1, a_s1, skip1_id,
+    W3, a3, W4, a4,
+    *,
+    steps: int = 24,
+):
+    """Cross-block diagonal channel scaling across 2 consecutive conv ResBlocks:
+        y2 = B_2(ReLU(B_1(x))),
+    exploiting ReLU(D z) = D ReLU(z) for any positive diagonal channel vector `d > 0`:
+        ||B_2(ReLU(B_1(x)))|| <= L(D B_1) * L(B_2 D^{-1}) * ||x||.
+    Optimizes `log(d)` starting at `d = 1` in `complex64` and certifies BOTH rescaled
+    blocks with exact FP64 continuous-torus `_conv_fourier_lipsdp`.
+    Returns `(lip_1_scaled * lip_2_scaled, lip_2_scaled)` or `(inf, inf)`.
+    """
+    torch = _torch()
+    if any(w.dim() != 4 for w in (W1, W2, W3, W4)):
+        return math.inf, math.inf
+    if any(int(aa.get("groups", 1)) != 1 for aa in (a1, a2, a3, a4)):
+        return math.inf, math.inf
+    if any(tuple(int(x) for x in aa["stride"]) != (1, 1) for aa in (a2, a3, a4)):
+        return math.inf, math.inf
+    C2 = int(W2.shape[0])
+    if int(W3.shape[1]) != C2 or int(W4.shape[0]) != C2:
+        return math.inf, math.inf
+    # Most effective when Block 1 is a projection-skip block (Ws1 != I) so scaling doesn't inflate I
+    if skip1_id or Ws1 is None or Ws1.dim() != 4:
+        return math.inf, math.inf
+    max_c = max(C2, int(W1.shape[0]), int(W3.shape[0]), int(W1.shape[1]) * int(a1["stride"][0]) * int(a1["stride"][1]))
+    if max_c > (512 if W1.is_cuda else 128):
+        return math.inf, math.inf
+
+    dev = W1.device
+    M = 16 if max_c <= 256 else 12
+    _, H1 = _polyphase_taps_2d(W1, a1, M)
+    _, H2 = _polyphase_taps_2d(W2, a2, M)
+    _, Hs1 = _polyphase_taps_2d(Ws1, a_s1, M)
+    _, H3 = _polyphase_taps_2d(W3, a3, M)
+    _, H4 = _polyphase_taps_2d(W4, a4, M)
+    H1c = H1.to(torch.complex64)
+    H2c = H2.to(torch.complex64)
+    Hs1c = Hs1.to(torch.complex64)
+    H3c = H3.to(torch.complex64)
+    H4c = H4.to(torch.complex64)
+    eye2 = torch.eye(C2, dtype=torch.complex64, device=dev).unsqueeze(0)
+
+    # Optimize channel scaling `d` (start at 1.0) minimizing proxy log(||D H2|| ||H1|| + ||D Hs1||) + log(||H4|| ||H3 D^-1|| + ||D^-1||)
+    log_d = torch.zeros(C2, dtype=torch.float32, device=dev, requires_grad=True)
+    opt = torch.optim.Adam([log_d], lr=0.15)
+    v1 = v2 = v3 = None
+    best_ld = log_d.detach().clone()
+    best_score = math.inf
+    with torch.enable_grad():
+        for _ in range(steps):
+            opt.zero_grad()
+            d = torch.exp(log_d.clamp(-2.5, 2.5))
+            dc = d.to(torch.complex64)
+            inv_dc = (1.0 / d).to(torch.complex64)
+            H2d = dc.reshape(1, C2, 1) * H2c
+            Hs1d = dc.reshape(1, C2, 1) * Hs1c
+            H3d = H3c * inv_dc.reshape(1, 1, C2)
+            G2d = H2d.conj().transpose(-2, -1) @ H2d
+            Gs1d = Hs1d.conj().transpose(-2, -1) @ Hs1d
+            G3d = H3d.conj().transpose(-2, -1) @ H3d
+            l2, v1 = _power_lmax_estimate(G2d, iters=6 if v1 is None else 3, v_init=v1)
+            ls1, v2 = _power_lmax_estimate(Gs1d, iters=6 if v2 is None else 3, v_init=v2)
+            l3, v3 = _power_lmax_estimate(G3d, iters=6 if v3 is None else 3, v_init=v3)
+            # Proxy product of block norms (differentiable, fast)
+            b1 = torch.sqrt(ls1.max().clamp(min=1e-12)) + torch.sqrt(l2.max().clamp(min=1e-12))
+            b2 = inv_dc.abs().max() + torch.sqrt(l3.max().clamp(min=1e-12))
+            loss = torch.log(b1) + torch.log(b2)
+            sc = float(loss.detach().item())
+            if math.isfinite(sc) and sc < best_score:
+                best_score = sc
+                best_ld = log_d.detach().clone()
+            loss.backward()
+            opt.step()
+
+    with torch.no_grad():
+        d_opt = torch.exp(best_ld.clamp(-2.5, 2.5)).double()
+        if float((d_opt.max() / d_opt.min()).item()) < 1.05:
+            return math.inf, math.inf
+        W2_s = W2.double() * d_opt.reshape(C2, 1, 1, 1)
+        Ws1_s = Ws1.double() * d_opt.reshape(C2, 1, 1, 1)
+        W3_s = W3.double() / d_opt.reshape(1, C2, 1, 1)
+        Ws2_s = torch.diag(1.0 / d_opt).reshape(C2, C2, 1, 1)
+        as2_s = {"stride": (1, 1), "pads": (0, 0, 0, 0), "dilation": (1, 1), "groups": 1}
+        lip1, _ = _conv_fourier_lipsdp(W1, a1, W2_s, a2, Ws=Ws1_s, a_s=a_s1, skip_is_id=False, steps=36)
+        lip2, _ = _conv_fourier_lipsdp(W3_s, a3, W4, a4, Ws=Ws2_s, a_s=as2_s, skip_is_id=False, steps=36)
+        if math.isfinite(lip1) and math.isfinite(lip2):
+            return lip1 * lip2 * (1.0 + 1e-10), lip2
+    return math.inf, math.inf
+
+
+def _eclipse_partition_sectors(n: int, alpha_vec, beta_vec, dev):
+    """Partition `n` ReLU indices into `(idx_a, idx_u, d_plus_u, d_prod_u, idx_nd)` for
+    local sector `[alpha_j, beta_j] subset [0, 1]`."""
+    torch = _torch()
+    if alpha_vec is None and beta_vec is None:
+        idx_all = torch.arange(n, dtype=torch.long, device=dev)
+        empty = torch.empty(0, dtype=torch.long, device=dev)
+        d_plus = torch.full((n,), 0.5, dtype=torch.float64, device=dev)
+        d_prod = torch.zeros(n, dtype=torch.float64, device=dev)
+        return empty, idx_all, d_plus, d_prod, idx_all
+    alp = torch.zeros(n, dtype=torch.float64, device=dev) if alpha_vec is None else alpha_vec.double().reshape(n).clamp(0.0, 1.0)
+    bet = torch.ones(n, dtype=torch.float64, device=dev) if beta_vec is None else beta_vec.double().reshape(n).clamp(0.0, 1.0)
+    alp = torch.minimum(alp, bet)
+    dead = bet <= 1e-15
+    act = (~dead) & (alp >= 1.0 - 1e-15)
+    uns = (~dead) & (~act)
+    idx_a = act.nonzero().reshape(-1)
+    idx_u = uns.nonzero().reshape(-1)
+    idx_nd = (~dead).nonzero().reshape(-1)
+    d_plus = 0.5 * (alp[idx_u] + bet[idx_u])
+    d_prod = alp[idx_u] * bet[idx_u]
+    return idx_a, idx_u, d_plus, d_prod, idx_nd
+
+
+def _eclipse_relu_pullback(M_out, idx_a, idx_u, d_plus_u, d_prod_u, tr_u):
+    """Exact local-sector pullback of PSD metric `M_out` through ReLU `z = phi(y)` with
+    active indices `idx_a`, unstable indices `idx_u` (sector `[alpha, beta]`), and dead
+    indices dropped. Returns `(M_post, ok)` where `ok` is False iff Cholesky fails."""
+    torch = _torch()
+    n_out = M_out.shape[0]
+    dt = M_out.dtype
+    dev = M_out.device
+    n_a = int(idx_a.numel())
+    n_u = int(idx_u.numel())
+    if n_a == 0 and n_u == 0:
+        return torch.zeros((n_out, n_out), dtype=dt, device=dev), True
+    if n_u == 0:
+        if n_a == n_out:
+            return M_out, True
+        M_post = torch.zeros((n_out, n_out), dtype=dt, device=dev)
+        M_aa = M_out.index_select(0, idx_a).index_select(1, idx_a)
+        M_post[idx_a.unsqueeze(1), idx_a.unsqueeze(0)] = M_aa
+        return 0.5 * (M_post + M_post.T), True
+    # General case: unstable indices present
+    if n_u == n_out:
+        Nr = torch.diag(tr_u) - M_out
+        Nr = 0.5 * (Nr + Nr.T)
+        Lr, ir = torch.linalg.cholesky_ex(Nr)
+        if int(ir.item()) != 0:
+            return None, False
+        Bu = torch.diag(tr_u * d_plus_u.to(dt))
+        Xu = torch.linalg.solve_triangular(Lr, Bu, upper=False)
+        M_post = Xu.T @ Xu
+        if bool((d_prod_u > 0).any()):
+            M_post = M_post - torch.diag(tr_u * d_prod_u.to(dt))
+        return 0.5 * (M_post + M_post.T), True
+
+    M_uu = M_out.index_select(0, idx_u).index_select(1, idx_u)
+    Nr = torch.diag(tr_u) - M_uu
+    Nr = 0.5 * (Nr + Nr.T)
+    Lr, ir = torch.linalg.cholesky_ex(Nr)
+    if int(ir.item()) != 0:
+        return None, False
+    # Out-of-place assembly of Bu so multi-block autograd never sees in-place mutations
+    eye_u_full = torch.zeros((n_u, n_out), dtype=dt, device=dev)
+    eye_u_full[torch.arange(n_u, device=dev), idx_u] = 1.0
+    Bu = (tr_u * d_plus_u.to(dt)).unsqueeze(1) * eye_u_full
+    if n_a > 0:
+        mask_a = torch.zeros((1, n_out), dtype=dt, device=dev)
+        mask_a[0, idx_a] = 1.0
+        Bu = Bu + M_out.index_select(0, idx_u) * mask_a
+    Xu = torch.linalg.solve_triangular(Lr, Bu, upper=False)
+    M_post = Xu.T @ Xu
+    if n_a > 0:
+        mask_a1 = torch.zeros((n_out,), dtype=dt, device=dev)
+        mask_a1[idx_a] = 1.0
+        M_post = M_post + M_out * (mask_a1.unsqueeze(1) * mask_a1.unsqueeze(0))
+    if bool((d_prod_u > 0).any()):
+        diag_sub = torch.zeros((n_out,), dtype=dt, device=dev)
+        diag_sub = diag_sub.scatter(0, idx_u, tr_u * d_prod_u.to(dt))
+        M_post = M_post - torch.diag(diag_sub)
+    return 0.5 * (M_post + M_post.T), True
+
+
+def _eclipse_block_pullback(
+    M_out,
+    A_s,
+    A_1,
+    A_2,
+    r_part,
+    b_part,
+    tr_u,
+    tb_u,
+    *,
+    has_post_relu: bool = True,
+    compute_M_in: bool = True,
+):
+    """Differentiable or FP64 exact pullback through optional post-ReLU + residual block:
+        y = A_s x + A_2 phi_b(A_1 x),   z = phi_r(y).
+    Returns `(M_in_or_factors, M_post, ok)`. When `compute_M_in=False`, returns a tuple
+    of matrix-free factors `(A_se, M_post_Ase, Xb, A_1u, tb_dx)` instead of `M_in`."""
+    torch = _torch()
+    dt = M_out.dtype
+    if has_post_relu:
+        idx_ar, idx_ur, dp_r, dx_r, _ = r_part
+        M_post, ok_r = _eclipse_relu_pullback(M_out, idx_ar, idx_ur, dp_r, dx_r, tr_u)
+        if not ok_r:
+            return None, None, False
+    else:
+        M_post = M_out
+
+    idx_ab, idx_ub, dp_b, dx_b, _ = b_part
+    n_ab = int(idx_ab.numel())
+    n_ub = int(idx_ub.numel())
+    if n_ab > 0:
+        A_se = A_s + A_2.index_select(1, idx_ab) @ A_1.index_select(0, idx_ab)
+    else:
+        A_se = A_s
+    M_post_Ase = M_post @ A_se
+    if n_ub == 0:
+        if compute_M_in:
+            M_in = A_se.T @ M_post_Ase
+            return 0.5 * (M_in + M_in.T), M_post, True
+        return (A_se, M_post_Ase, None, None, None), M_post, True
+
+    A_1u = A_1.index_select(0, idx_ub) if n_ub < A_1.shape[0] else A_1
+    A_2u = A_2.index_select(1, idx_ub) if n_ub < A_2.shape[1] else A_2
+    M_post_A2u = M_post @ A_2u
+    G2 = A_2u.T @ M_post_A2u
+    G2 = 0.5 * (G2 + G2.T)
+    Nb = torch.diag(tb_u) - G2
+    Nb = 0.5 * (Nb + Nb.T)
+    Lb, ib = torch.linalg.cholesky_ex(Nb)
+    if int(ib.item()) != 0:
+        return None, None, False
+    B = A_2u.T @ M_post_Ase + (tb_u * dp_b.to(dt)).unsqueeze(1) * A_1u
+    Xb = torch.linalg.solve_triangular(Lb, B, upper=False)
+    has_dx = bool((dx_b > 0).any())
+    tb_dx = (tb_u * dx_b.to(dt)) if has_dx else None
+    if not compute_M_in:
+        return (A_se, M_post_Ase, Xb, A_1u if has_dx else None, tb_dx), M_post, True
+    M_in = A_se.T @ M_post_Ase + Xb.T @ Xb
+    if has_dx:
+        M_in = M_in - A_1u.T @ (tb_dx.unsqueeze(1) * A_1u)
+    return 0.5 * (M_in + M_in.T), M_post, True
+
+
+def _power_lmax_matfree(factors, n_in: int, dev, iters: int = 8, v_init=None):
+    """Differentiable power-iteration lmax estimate for matrix-free PSD operator
+    `M_in = A_se^T M_post_Ase + Xb^T Xb - A_1u^T diag(tb_dx) A_1u`."""
+    torch = _torch()
+    A_se, M_post_Ase, Xb, A_1u, tb_dx = factors
+
+    def _mv(v):
+        y = A_se.T @ (M_post_Ase @ v)
+        if Xb is not None:
+            y = y + Xb.T @ (Xb @ v)
+        if A_1u is not None and tb_dx is not None:
+            y = y - A_1u.T @ (tb_dx * (A_1u @ v))
+        return y
+
+    if v_init is None:
+        g = torch.Generator(device="cpu").manual_seed(0)
+        v = torch.randn(n_in, generator=g, dtype=A_se.dtype).to(dev)
+    else:
+        v = v_init.detach()
+    v = v / v.norm().clamp(min=1e-12)
+    with torch.no_grad():
+        for _ in range(iters):
+            w = _mv(v)
+            nrm = w.norm().clamp(min=1e-12)
+            v = w / nrm
+    mv = _mv(v)
+    return (v * mv).sum(), v.detach()
+
+
+def _bwd_eclipse_relu_block(
+    M_out,
+    A_s,
+    A_1,
+    A_2,
+    *,
+    has_post_relu: bool = True,
+    steps: int = 45,
+    alpha_r=None,
+    beta_r=None,
+    alpha_b=None,
+    beta_b=None,
+    return_params: bool = False,
+    matrix_free_in: bool = False,
+):
+    """Exact Joint Backward ECLIPSE pullback of a PSD quadratic output metric `M_out >= 0`
+    through an optional post-block ReLU and a residual block with optional local sectors:
+
+        y = A_s x + A_2 phi_b(A_1 x),   z = phi_r(y)  (if has_post_relu else y).
+
+    Certifies in FP64 via Cholesky a PSD input metric `M_in >= 0` satisfying:
+        (z - z')^T M_out (z - z') <= (x - x')^T M_in (x - x')  for ALL valid pairs.
+
+    Returns `(M_in, L_in, L_mid, L_out)` (or `(M_in, L_in, L_mid, L_out, tr_opt, tb_opt)`
+    when `return_params=True`). When `matrix_free_in=True`, avoids allocating `M_in` during
+    FP32 Adam (for large `n_in`, e.g. `16384`) and returns `M_in = None` after FP64 cert."""
+    torch = _torch()
+    dev = M_out.device
+    M_out = 0.5 * (M_out.double() + M_out.double().T)
+    A_s = A_s.double()
+    A_1 = A_1.double()
+    A_2 = A_2.double()
+    n_out, n_in = A_s.shape
+    n_mid = A_1.shape[0]
+    lmax_out = _certify_hermitian_lmax(M_out)
+    if not math.isfinite(lmax_out) or lmax_out <= 0.0:
+        z_in = None if matrix_free_in else torch.zeros((n_in, n_in), dtype=torch.float64, device=dev)
+        if return_params:
+            return z_in, 0.0, 0.0, 0.0, None, None
+        return z_in, 0.0, 0.0, 0.0
+
+    r_part = _eclipse_partition_sectors(n_out, alpha_r, beta_r, dev) if has_post_relu else None
+    b_part = _eclipse_partition_sectors(n_mid, alpha_b, beta_b, dev)
+    n_ur = int(r_part[1].numel()) if has_post_relu else 0
+    n_ub = int(b_part[1].numel())
+    idx_nd_b = b_part[4]
+
+    def _cert_metrics(M_in_c, M_post_c):
+        L_in_c = math.sqrt(max(0.0, _certify_hermitian_lmax(M_in_c)))
+        L_out_c = math.sqrt(max(0.0, _certify_hermitian_lmax(M_post_c)))
+        if int(idx_nd_b.numel()) == 0:
+            L_mid_c = 0.0
+        else:
+            A_2nd = A_2.index_select(1, idx_nd_b) if int(idx_nd_b.numel()) < n_mid else A_2
+            G2_nd = A_2nd.T @ M_post_c @ A_2nd
+            G2_nd = 0.5 * (G2_nd + G2_nd.T)
+            L_mid_c = math.sqrt(max(0.0, _certify_hermitian_lmax(G2_nd)))
+        return L_in_c, L_mid_c, L_out_c
+
+    # Fast exact linear path when no unstable ReLUs exist on either layer
+    if n_ur == 0 and n_ub == 0:
+        M_in, M_post, ok = _eclipse_block_pullback(
+            M_out, A_s, A_1, A_2, r_part, b_part, None, None,
+            has_post_relu=has_post_relu, compute_M_in=True,
+        )
+        if not ok:
+            M_in = torch.zeros((n_in, n_in), dtype=torch.float64, device=dev)
+            M_post = torch.zeros((n_out, n_out), dtype=torch.float64, device=dev)
+        L_in, L_mid, L_out = _cert_metrics(M_in, M_post)
+        ret_M = None if matrix_free_in else M_in
+        if return_params:
+            return ret_M, L_in, L_mid, L_out, None, None
+        return ret_M, L_in, L_mid, L_out
+
+    scale = max(lmax_out, 1e-30)
+
+    # Construct strictly PD initial (tr_init, tb_init) via diagonal preconditioning
+    tr_init = None
+    if has_post_relu and n_ur > 0:
+        idx_ur = r_part[1]
+        M_uu = M_out.index_select(0, idx_ur).index_select(1, idx_ur) if n_ur < n_out else M_out
+        d_r = M_uu.diagonal().clamp(min=1e-12 * scale)
+        inv_sr = d_r.rsqrt()
+        rho_r = _certify_hermitian_lmax(M_uu * (inv_sr.unsqueeze(1) * inv_sr.unsqueeze(0)))
+        tr_init = torch.maximum((rho_r * 1.45) * d_r, torch.full_like(d_r, 1e-12 * scale))
+        M_post0, ok_r0 = _eclipse_relu_pullback(M_out, r_part[0], r_part[1], r_part[2], r_part[3], tr_init)
+        if not ok_r0:
+            tr_init = torch.full((n_ur,), 2.2 * lmax_out, dtype=torch.float64, device=dev)
+            M_post0, _ = _eclipse_relu_pullback(M_out, r_part[0], r_part[1], r_part[2], r_part[3], tr_init)
+    elif has_post_relu:
+        M_post0, _ = _eclipse_relu_pullback(M_out, r_part[0], r_part[1], r_part[2], r_part[3], None)
+    else:
+        M_post0 = M_out
+
+    tb_init = None
+    if n_ub > 0:
+        idx_ub = b_part[1]
+        A_2u = A_2.index_select(1, idx_ub) if n_ub < n_mid else A_2
+        G20 = A_2u.T @ M_post0 @ A_2u
+        G20 = 0.5 * (G20 + G20.T)
+        d2 = G20.diagonal().clamp(min=1e-12 * scale)
+        inv_s = d2.rsqrt()
+        rho2 = _certify_hermitian_lmax(G20 * (inv_s.unsqueeze(1) * inv_s.unsqueeze(0)))
+        tb_init = torch.maximum((rho2 * 1.45) * d2, torch.full_like(d2, 1e-12 * scale))
+
+    # FP32 cosine-LR Adam on unstable multipliers
+    Mf = (M_out / scale).float()
+    Asf, A1f, A2f = A_s.float(), A_1.float(), A_2.float()
+    opt_vars = []
+    log_tr = best_ltr = None
+    if tr_init is not None:
+        log_tr = torch.log((tr_init / scale).float().clamp(min=1e-12)).clone().detach().requires_grad_(True)
+        best_ltr = log_tr.detach().clone()
+        opt_vars.append(log_tr)
+    log_tb = best_ltb = None
+    if tb_init is not None:
+        log_tb = torch.log((tb_init / scale).float().clamp(min=1e-12)).clone().detach().requires_grad_(True)
+        best_ltb = log_tb.detach().clone()
+        opt_vars.append(log_tb)
+
+    if steps > 0 and opt_vars:
+        best_obj = math.inf
+        lr_max, lr_min = (0.32, 0.04) if (log_tr is not None and log_tb is not None) else (0.35, 0.035)
+        opt = torch.optim.Adam(opt_vars, lr=lr_max)
+        v_pow = None
+        with torch.enable_grad():
+            for step in range(steps):
+                opt.zero_grad()
+                lr_cur = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * step / max(steps, 1)))
+                for pg in opt.param_groups:
+                    pg["lr"] = min(pg["lr"], lr_cur)
+                trv = torch.exp(log_tr.clamp(-14.0, 24.0)) if log_tr is not None else None
+                tbv = torch.exp(log_tb.clamp(-14.0, 24.0)) if log_tb is not None else None
+                res_in, _, ok_f = _eclipse_block_pullback(
+                    Mf, Asf, A1f, A2f, r_part, b_part, trv, tbv,
+                    has_post_relu=has_post_relu, compute_M_in=not matrix_free_in,
+                )
+                if not ok_f:
+                    with torch.no_grad():
+                        if log_tr is not None:
+                            log_tr.copy_(0.5 * (log_tr + best_ltr))
+                        if log_tb is not None:
+                            log_tb.copy_(0.5 * (log_tb + best_ltb))
+                        for pg in opt.param_groups:
+                            pg["lr"] *= 0.6
+                    continue
+                if matrix_free_in:
+                    lm, v_pow = _power_lmax_matfree(res_in, n_in, dev, iters=8 if v_pow is None else 4, v_init=v_pow)
+                else:
+                    lm, v_pow = _power_lmax_estimate(res_in, iters=8 if v_pow is None else 4, v_init=v_pow)
+                val = float(lm.detach().item())
+                if math.isfinite(val) and val < best_obj:
+                    best_obj = val
+                    if log_tr is not None:
+                        best_ltr = log_tr.detach().clone()
+                    if log_tb is not None:
+                        best_ltb = log_tb.detach().clone()
+                if step + 1 >= steps or not lm.requires_grad:
+                    break
+                (lm / lm.detach().clamp(min=1e-12)).backward()
+                opt.step()
+
+    # Exact FP64 Cholesky certification
+    with torch.no_grad():
+        tr_opt = (torch.exp(best_ltr.clamp(-14.0, 24.0)).double() * scale) if best_ltr is not None else None
+        tb_opt = (torch.exp(best_ltb.clamp(-14.0, 24.0)).double() * scale) if best_ltb is not None else None
+        pad_r_list = (1.0, 1.01, 1.04, 1.12, 1.3) if tr_opt is not None else (1.0,)
+        pad_b_list = (1.0, 1.01, 1.04, 1.12, 1.3, 2.0) if tb_opt is not None else (1.0,)
+        for p1 in pad_r_list:
+            trp = tr_opt * p1 if tr_opt is not None else None
+            for p2 in pad_b_list:
+                tbp = tb_opt * p2 if tb_opt is not None else None
+                M_in, M_post, ok64 = _eclipse_block_pullback(
+                    M_out, A_s, A_1, A_2, r_part, b_part, trp, tbp,
+                    has_post_relu=has_post_relu, compute_M_in=True,
+                )
+                if ok64:
+                    L_in, L_mid, L_out = _cert_metrics(M_in, M_post)
+                    ret_M = None if matrix_free_in else M_in
+                    if return_params:
+                        return ret_M, L_in, L_mid, L_out, trp, tbp
+                    return ret_M, L_in, L_mid, L_out
+
+        # Guaranteed-PD fallback using initial (tr_init, tb_init)
+        M_in, M_post, ok0 = _eclipse_block_pullback(
+            M_out, A_s, A_1, A_2, r_part, b_part, tr_init, tb_init,
+            has_post_relu=has_post_relu, compute_M_in=True,
+        )
+        if not ok0:
+            if return_params:
+                return None, math.inf, math.inf, math.inf, None, None
+            return None, math.inf, math.inf, math.inf
+        L_in, L_mid, L_out = _cert_metrics(M_in, M_post)
+        ret_M = None if matrix_free_in else M_in
+        if return_params:
+            return ret_M, L_in, L_mid, L_out, tr_init, tb_init
+        return ret_M, L_in, L_mid, L_out
+
+
+def _bwd_eclipse_chain_joint(
+    M_init,
+    block_specs: List[dict],
+    *,
+    steps: int = 16,
+):
+    """End-to-end joint multi-block Backward ECLIPSE refinement warm-started from greedy
+    per-block multipliers `(tr_init, tb_init)`.
+
+    Each entry of `block_specs` has keys:
+      `A_s, A_1, A_2, has_post_relu, r_part, b_part, tr_init, tb_init, matrix_free_in`.
+    Optimizes ALL blocks' `(log_tr_k, log_tb_k)` simultaneously in FP32 with gradient
+    checkpointing to minimize the final pulled-back `lmax(M_final)`, then certifies the
+    entire chain in exact FP64 Cholesky.
+    Returns `list of (L_in, L_mid, L_out)` per block, or `None` if certification fails.
+    """
+    torch = _torch()
+    if len(block_specs) < 2 or steps <= 0:
+        return None
+    dev = M_init.device
+    M0 = 0.5 * (M_init.double() + M_init.double().T)
+    lmax0 = _certify_hermitian_lmax(M0)
+    if not math.isfinite(lmax0) or lmax0 <= 0.0:
+        return None
+    scale = max(lmax0, 1e-30)
+
+    # Pre-convert per-block matrices to FP32 and build trainable log-multipliers
+    f32_blocks = []
+    opt_vars = []
+    best_vars = []
+    for sp in block_specs:
+        Asf = sp["A_s"].float()
+        A1f = sp["A_1"].float()
+        A2f = sp["A_2"].float()
+        ltr = None
+        if sp["tr_init"] is not None:
+            ltr = torch.log((sp["tr_init"].double() / scale).float().clamp(min=1e-12)).clone().detach().requires_grad_(True)
+            opt_vars.append(ltr)
+            best_vars.append(ltr.detach().clone())
+        ltb = None
+        if sp["tb_init"] is not None:
+            ltb = torch.log((sp["tb_init"].double() / scale).float().clamp(min=1e-12)).clone().detach().requires_grad_(True)
+            opt_vars.append(ltb)
+            best_vars.append(ltb.detach().clone())
+        f32_blocks.append((Asf, A1f, A2f, sp["has_post_relu"], sp["r_part"], sp["b_part"], sp["matrix_free_in"], ltr, ltb))
+
+    if not opt_vars:
+        return None
+
+    M0_f = (M0 / scale).float()
+    n_in_last = block_specs[-1]["A_s"].shape[1]
+    last_mf = bool(block_specs[-1]["matrix_free_in"])
+    lr_max, lr_min = 0.14, 0.02
+    opt = torch.optim.Adam(opt_vars, lr=lr_max)
+    best_obj = math.inf
+    v_pow = None
+
+    def _run_block_ckpt(M_in_f, trv_in, tbv_in, blk_idx: int):
+        Asf, A1f, A2f, has_r, rp, bp, mf, _, _ = f32_blocks[blk_idx]
+        tr_arg = trv_in if trv_in.numel() > 0 else None
+        tb_arg = tbv_in if tbv_in.numel() > 0 else None
+        res_in, _, ok_f = _eclipse_block_pullback(
+            M_in_f, Asf, A1f, A2f, rp, bp, tr_arg, tb_arg,
+            has_post_relu=has_r, compute_M_in=True,
+        )
+        if not ok_f:
+            raise RuntimeError("cholesky_fail")
+        return res_in
+
+    empty_f = torch.empty(0, dtype=torch.float32, device=dev)
+    with torch.enable_grad():
+        for step in range(steps):
+            opt.zero_grad()
+            lr_cur = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * step / max(steps, 1)))
+            for pg in opt.param_groups:
+                pg["lr"] = min(pg["lr"], lr_cur)
+            try:
+                M_cur = M0_f
+                last_factors = None
+                for idx_b, (Asf, A1f, A2f, has_r, rp, bp, mf, ltr, ltb) in enumerate(f32_blocks):
+                    trv = torch.exp(ltr.clamp(-14.0, 24.0)) if ltr is not None else empty_f
+                    tbv = torch.exp(ltb.clamp(-14.0, 24.0)) if ltb is not None else empty_f
+                    if idx_b + 1 == len(f32_blocks) and mf:
+                        res_in, _, ok_f = _eclipse_block_pullback(
+                            M_cur, Asf, A1f, A2f, rp, bp,
+                            trv if ltr is not None else None,
+                            tbv if ltb is not None else None,
+                            has_post_relu=has_r, compute_M_in=False,
+                        )
+                        if not ok_f:
+                            raise RuntimeError("cholesky_fail")
+                        last_factors = res_in
+                    else:
+                        M_cur = torch.utils.checkpoint.checkpoint(
+                            _run_block_ckpt, M_cur, trv, tbv, idx_b, use_reentrant=False,
+                        )
+                if last_mf:
+                    lm, v_pow = _power_lmax_matfree(last_factors, n_in_last, dev, iters=8 if v_pow is None else 4, v_init=v_pow)
+                else:
+                    lm, v_pow = _power_lmax_estimate(M_cur, iters=8 if v_pow is None else 4, v_init=v_pow)
+            except RuntimeError:
+                with torch.no_grad():
+                    for var, bvar in zip(opt_vars, best_vars):
+                        var.copy_(0.5 * (var + bvar))
+                    for pg in opt.param_groups:
+                        pg["lr"] *= 0.5
+                continue
+
+            val = float(lm.detach().item())
+            if math.isfinite(val) and val < best_obj:
+                best_obj = val
+                best_vars = [v.detach().clone() for v in opt_vars]
+            if step + 1 >= steps or not lm.requires_grad:
+                break
+            (lm / lm.detach().clamp(min=1e-12)).backward()
+            opt.step()
+
+    if not math.isfinite(best_obj):
+        return None
+
+    # Exact FP64 Cholesky certification pass across the entire chain
+    with torch.no_grad():
+        vi = 0
+        opt_pairs = []
+        for sp in block_specs:
+            tr_c = None
+            if sp["tr_init"] is not None:
+                tr_c = torch.exp(best_vars[vi].clamp(-14.0, 24.0)).double() * scale
+                vi += 1
+            tb_c = None
+            if sp["tb_init"] is not None:
+                tb_c = torch.exp(best_vars[vi].clamp(-14.0, 24.0)).double() * scale
+                vi += 1
+            opt_pairs.append((tr_c, tb_c))
+
+        for pad in (1.0, 1.01, 1.04, 1.10, 1.25):
+            M_cur64 = M0
+            metrics = []
+            all_ok = True
+            for sp, (tr_c, tb_c) in zip(block_specs, opt_pairs):
+                trp = tr_c * pad if tr_c is not None else None
+                tbp = tb_c * pad if tb_c is not None else None
+                M_next, M_post, ok64 = _eclipse_block_pullback(
+                    M_cur64, sp["A_s"].double(), sp["A_1"].double(), sp["A_2"].double(),
+                    sp["r_part"], sp["b_part"], trp, tbp,
+                    has_post_relu=sp["has_post_relu"], compute_M_in=True,
+                )
+                if not ok64:
+                    all_ok = False
+                    break
+                L_in_c = math.sqrt(max(0.0, _certify_hermitian_lmax(M_next)))
+                L_out_c = math.sqrt(max(0.0, _certify_hermitian_lmax(M_post)))
+                idx_nd_b = sp["b_part"][4]
+                if int(idx_nd_b.numel()) == 0:
+                    L_mid_c = 0.0
+                else:
+                    A_2 = sp["A_2"].double()
+                    A_2nd = A_2.index_select(1, idx_nd_b) if int(idx_nd_b.numel()) < A_2.shape[1] else A_2
+                    G2_nd = A_2nd.T @ M_post @ A_2nd
+                    G2_nd = 0.5 * (G2_nd + G2_nd.T)
+                    L_mid_c = math.sqrt(max(0.0, _certify_hermitian_lmax(G2_nd)))
+                if not (math.isfinite(L_in_c) and math.isfinite(L_mid_c) and math.isfinite(L_out_c)):
+                    all_ok = False
+                    break
+                metrics.append((L_in_c, L_mid_c, L_out_c))
+                M_cur64 = M_next
+            if all_ok:
+                return metrics
+    return None
+
+
 # --------------------------------------------------------------------------------------------
 # The analyzer
 # --------------------------------------------------------------------------------------------
@@ -429,15 +2083,22 @@ class BacksubAnalyzer:
         self.ibnd: Dict[str, object] = {}       # forward bounds of unit-internal values
         self.arng: Dict[int, Dict[str, tuple]] = {KE1: {}, KE2: {}, KD: {}}
         self.l2: Dict[str, object] = {}         # certified per-tensor L2 norm bounds [5]
+        self.l2_weighted: Dict[str, tuple] = {} # vid -> (d_vec [K] > 0, l2_d [5]) for anisotropic ECLIPSE -> fc
         self.z_max = 0 if self.prob else int(getattr(config, "zonotope_generators", 256) or 0)
         self.z_promote = max(16, self.z_max // 4) if self.z_max > 0 else 0
         self._zalloc = SymAllocator()
         self.zv: Dict[str, Zonotope] = {}       # value zonotope enclosing F(x)
         self.zd: Dict[int, Dict[str, Zonotope]] = {KE1: {}, KE2: {}, KD: {}}
         self._spec_cache: Dict[tuple, float] = {}
+        self._rt_fast_l2 = bool(getattr(config, "fast_l2", False))
         self._conv_src: Dict[str, tuple] = {}   # conv output -> (in_vid, W_id, attrs, inj_l2)
         self._lin_src: Dict[str, tuple] = {}    # linear/conv(+bn) out -> (in_vid, kind, W, attrs, inj_l2)
-        self._relu_src: Dict[str, tuple] = {}   # relu(lin) out -> same tuple for W2 D^-1 relu(D W1)
+        self._relu_src: Dict[str, tuple] = {}   # relu(lin) out -> (in_vid, kind, W, attrs, inj_l2, pre_vid)
+        self._res_block_src: Dict[str, tuple] = {}  # W2(relu(W1(x0))) out -> (x0, pre_vid, kind, W1, a1, rho1, W2, a2, rho2)
+        self._stage_block_src: Dict[str, tuple] = {}  # ResBlock add out -> (x0, W1, a1, W2, a2, Ws, a_s, skip_is_id)
+        self._stage_relu_src: Dict[str, tuple] = {}   # relu(ResBlock) out -> same tuple for 2-block chained Fourier LipSDP
+        self._eclipse_blk: Dict[str, tuple] = {}      # ResBlock add out -> full finite/Fourier metadata for Backward ECLIPSE
+        self._eclipse_relu: Dict[str, tuple] = {}     # relu(ResBlock) out -> same metadata for Backward ECLIPSE
         self._jcache: Dict[str, dict] = {}
         self._res: Dict[str, object] = {}
         import collections
@@ -446,6 +2107,67 @@ class BacksubAnalyzer:
         self.unit_of: Dict[str, object] = {}
         self.reports: List[dict] = []
         self.stats = {"backsub_rows": 0, "backsub_seconds": 0.0}
+        self._pos_lb = self._compute_pos_lb(self.k)
+
+    @staticmethod
+    def _compute_pos_lb(k):
+        """Provable scalar lower bounds (>= 0.0) that hold in BOTH exact real arithmetic
+        and IEEE-754 floating-point arithmetic (any rounding mode / reduction order)."""
+        lb: Dict[str, float] = {}
+        def _get(vid):
+            if vid is None:
+                return None
+            if vid in lb:
+                return lb[vid]
+            v = k.values.get(vid)
+            if v is not None and v.kind == "const" and v.data is not None:
+                try:
+                    arr = np.asarray(v.data, dtype=np.float64)
+                    if arr.size > 0 and np.all(np.isfinite(arr)):
+                        mn = float(np.min(arr))
+                        if mn >= 0.0:
+                            # Use float32-rounded-down value if float32 const so fl(c) >= lb
+                            if v.dtype == "float32":
+                                mn = float(np.float32(mn))
+                            return mn
+                except Exception:
+                    return None
+            return None
+        for n in k.topo_order():
+            if not n.outputs:
+                continue
+            o = n.outputs[0]
+            op = n.op
+            if op in ("abs", "relu", "exp", "sigmoid", "softmax", "sqrt"):
+                lb[o] = 0.0
+            elif op == "mul" and len(n.inputs) == 2 and n.inputs[0] == n.inputs[1]:
+                lb[o] = 0.0
+            elif op == "pow" and len(n.inputs) == 2:
+                v_exp = k.values.get(n.inputs[1])
+                if v_exp is not None and v_exp.kind == "const" and v_exp.exact == 2:
+                    lb[o] = 0.0
+            elif op == "max" and n.inputs:
+                vals = [_get(i) for i in n.inputs]
+                known = [x for x in vals if x is not None]
+                if known:
+                    lb[o] = max(known)
+            elif op == "add" and n.inputs:
+                vals = [_get(i) for i in n.inputs]
+                if all(x is not None for x in vals):
+                    # In IEEE-754, fl(x + y) >= max(x, y) for all x, y >= 0
+                    lb[o] = max(vals)
+            elif op in ("reduce_sum", "reduce_mean", "avg_pool", "reshape", "permute",
+                        "slice", "broadcast_to", "concat") and n.inputs:
+                vals = [_get(i) for i in n.inputs]
+                if all(x is not None for x in vals):
+                    lb[o] = 0.0 if op in ("reduce_sum", "reduce_mean", "avg_pool") else min(vals)
+            elif op == "cast" and n.inputs:
+                to_dt = n.attrs.get("to", "")
+                if to_dt in ("float16", "bfloat16", "float32", "float64"):
+                    v0 = _get(n.inputs[0])
+                    if v0 is not None:
+                        lb[o] = 0.0
+        return lb
 
     # ---- configuration ----
 
@@ -582,7 +2304,9 @@ class BacksubAnalyzer:
             rng[vid] = (x, x)
             B = torch.zeros((5,) + tuple(x.shape), dtype=torch.float64, device=self.dev)
             if v.exact is not None:
-                B[K64] = fpm.FORMATS["float64"].u * x.abs()
+                from fractions import Fraction
+                if Fraction(float(v.exact)) != v.exact:
+                    B[K64] = fpm.FORMATS["float64"].u * x.abs()
             bnd[vid] = B
         else:
             x = torch.as_tensor(d, device=self.dev)
@@ -637,7 +2361,17 @@ class BacksubAnalyzer:
             ok = lo_n <= hi_n
             lo = torch.where(ok, lo_n, lo)
             hi = torch.where(ok, hi_n, hi)
+        plb = self._get_pos_lb(vid)
+        if plb is not None:
+            lo = lo.clamp(min=plb)
         return lo, hi
+
+    def _get_pos_lb(self, vid):
+        d = getattr(self, "_pos_lb", None)
+        if d is None:
+            d = self._compute_pos_lb(self.k)
+            self._pos_lb = d
+        return d.get(vid)
 
     def _only_side_range_any(self, vid, j):
         """Range enclosing program j's value P_j(x) alone (using asymmetric error interval)."""
@@ -647,7 +2381,11 @@ class BacksubAnalyzer:
         k_err = KE1 if j == 1 else KE2
         fl, fh = self.exact_range(vid)
         elo, ehi = self._arng_of(vid, k_err)
-        return fl + elo, fh + ehi
+        lo, hi = fl + elo, fh + ehi
+        plb = self._get_pos_lb(vid)
+        if plb is not None:
+            lo = lo.clamp(min=plb)
+        return lo, hi
 
     def side_range(self, vid, j):
         """Range enclosing both program j's value P_j(x) and F(x) (decoupled from the other side)."""
@@ -657,7 +2395,11 @@ class BacksubAnalyzer:
         k_err = KE1 if j == 1 else KE2
         fl, fh = self.exact_range(vid)
         elo, ehi = self._arng_of(vid, k_err)
-        return fl + elo.clamp(max=0.0), fh + ehi.clamp(min=0.0)
+        lo, hi = fl + elo.clamp(max=0.0), fh + ehi.clamp(min=0.0)
+        plb = self._get_pos_lb(vid)
+        if plb is not None:
+            lo = lo.clamp(min=plb)
+        return lo, hi
 
     def prog_range(self, vid):
         """Range enclosing the exact value and both programs' values (per element)."""
@@ -669,7 +2411,11 @@ class BacksubAnalyzer:
         e2l, e2h = self._arng_of(vid, KE2)
         lo_e = e1l.minimum(e2l).clamp(max=0.0)
         hi_e = e1h.maximum(e2h).clamp(min=0.0)
-        return fl + lo_e, fh + hi_e
+        lo, hi = fl + lo_e, fh + hi_e
+        plb = self._get_pos_lb(vid)
+        if plb is not None:
+            lo = lo.clamp(min=plb)
+        return lo, hi
 
     def _exact_range_any(self, vid):
         if self._bounds_of(vid) is not None:
@@ -713,6 +2459,261 @@ class BacksubAnalyzer:
         B[KD] = torch.minimum(B[KD], B[KE1] + B[KE2])
         return B
 
+    def _local_relu_sectors(self, pre_vid):
+        """Return exact sound local ReLU sector bounds `(alp_arb, bet_arb, has_tight_arb,
+        alp_kv, bet_kv, has_tight_kv)` for pre-ReLU value `pre_vid`:
+          - `(alp_arb, bet_arb)` holds for ANY pair `(z, z')` in `prog_range(pre_vid)`
+            (dead `hi <= 0 -> [0, 0]`, always-active `lo >= 0 -> [1, 1]`, unstable -> `[0, 1]`).
+          - `(alp_kv, bet_kv)` holds for centered pairs `(z, z_0)` with `z in exact_range(pre_vid)`
+            and exact center `z_0 in [c0 - eps64, c0 + eps64]`:
+              dead -> `[0, 0]`, active -> `[1, 1]`,
+              `z0_hi < 0` -> `[0, hi / (hi - z0_hi)]`,
+              `z0_lo > 0` -> `[z0_lo / (z0_lo - lo), 1]`.
+        """
+        torch = _torch()
+        lo_p, hi_p = self._range_any(pre_vid)
+        lo_p = lo_p.double().reshape(-1)
+        hi_p = hi_p.double().reshape(-1)
+        bet_arb = (hi_p > 0.0).double()
+        alp_arb = ((lo_p >= 0.0) & (hi_p > 0.0)).double()
+        bad_p = ~(torch.isfinite(lo_p) & torch.isfinite(hi_p) & (lo_p <= hi_p))
+        if bool(bad_p.any()):
+            alp_arb = torch.where(bad_p, torch.zeros_like(alp_arb), alp_arb)
+            bet_arb = torch.where(bad_p, torch.ones_like(bet_arb), bet_arb)
+        has_tight_arb = bool(((bet_arb - alp_arb) < 0.995).any())
+
+        lo_e, hi_e = self._exact_range_any(pre_vid)
+        lo_e = lo_e.double().reshape(-1)
+        hi_e = hi_e.double().reshape(-1)
+        c0 = self.c0[pre_vid].double().reshape(-1)
+        B_pre = self._bounds_of(pre_vid)
+        eps64 = B_pre[K64].double().reshape(-1) if B_pre is not None else torch.zeros_like(c0)
+        eps_safe = eps64 + 1e-12 * c0.abs() + 1e-30
+        z0_lo = c0 - eps_safe
+        z0_hi = c0 + eps_safe
+
+        dead = hi_e <= 0.0
+        active = (lo_e >= 0.0) & (~dead)
+        neg_c = (~dead) & (~active) & (z0_hi < 0.0)
+        pos_c = (~dead) & (~active) & (z0_lo > 0.0)
+
+        alp_kv = torch.zeros_like(lo_e)
+        bet_kv = torch.ones_like(lo_e)
+        bet_kv = torch.where(dead, torch.zeros_like(bet_kv), bet_kv)
+        alp_kv = torch.where(active, torch.ones_like(alp_kv), alp_kv)
+
+        b_neg = (hi_e / (hi_e - z0_hi).clamp(min=1e-30) * (1.0 + 1e-12)).clamp(0.0, 1.0)
+        bet_kv = torch.where(neg_c, b_neg, bet_kv)
+
+        a_pos = (z0_lo / (z0_lo - lo_e).clamp(min=1e-30) * (1.0 - 1e-12)).clamp(0.0, 1.0)
+        alp_kv = torch.where(pos_c, a_pos, alp_kv)
+        alp_kv = torch.minimum(alp_kv, bet_kv)
+
+        bad_e = ~(torch.isfinite(lo_e) & torch.isfinite(hi_e) & (lo_e <= hi_e) & torch.isfinite(c0))
+        if bool(bad_e.any()):
+            alp_kv = torch.where(bad_e, torch.zeros_like(alp_kv), alp_kv)
+            bet_kv = torch.where(bad_e, torch.ones_like(bet_kv), bet_kv)
+        has_tight_kv = bool(((bet_kv - alp_kv) < 0.995).any())
+        return alp_arb, bet_arb, has_tight_arb, alp_kv, bet_kv, has_tight_kv
+
+    def _apply_eclipse_chain(self, cur_l2, M_init, start_vid, *, has_first_relu: bool,
+                             max_blocks: int, get_l2, joint_steps: Optional[int] = None,
+                             allow_wide_in: bool = True):
+        if getattr(self, "_rt_fast_l2", False):
+            return cur_l2
+        """Pull a certified PSD output metric `M_init >= 0` backward through up to `max_blocks`
+        consecutive ResBlocks (via `_bwd_eclipse_relu_block` + end-to-end `_bwd_eclipse_chain_joint`)
+        using local dead/active sectors (all channels) and centered-point sectors (KV),
+        including matrix-free terminal pullback into wide early blocks (e.g. L2.0 `16384 -> 8192`)."""
+        torch = _torch()
+        is_cuda = (self.dev.type == "cuda")
+        lim = 8192 if is_cuda else 512
+        lim_in = (16384 if (is_cuda and allow_wide_in) else lim)
+        # Collect contiguous ResBlock chain walking backward
+        chain = []
+        vid = start_vid
+        is_relu = has_first_relu
+        while len(chain) < max_blocks:
+            if is_relu:
+                rec = self._eclipse_relu.get(vid)
+                if rec is None:
+                    break
+                meta, post_pre_vid = rec[:-1], rec[-1]
+            else:
+                meta = self._eclipse_blk.get(vid)
+                post_pre_vid = None
+                if meta is None:
+                    break
+            (x0, pre_vid, rb_kind, W1, a1, rho1, W2, a2, rho2,
+             Ws, a_s, skip_is_id, rho_s, in_shp, mid_shp, out_shp) = meta
+            if len(in_shp) < 2 or int(in_shp[0]) != 1 or int(out_shp[0]) != 1:
+                break
+            n_in = int(np.prod(in_shp[1:]))
+            n_mid = int(np.prod(mid_shp[1:]))
+            n_out = int(np.prod(out_shp[1:]))
+            if max(n_mid, n_out) > lim or n_in > lim_in or min(n_in, n_mid, n_out) <= 0:
+                break
+            mf_in = (n_in > lim)
+            chain.append((is_relu, post_pre_vid, mf_in, meta))
+            if mf_in:
+                break  # Terminal wide-input block (matrix-free Adam + final FP64 lmax cert)
+            vid = x0
+            is_relu = True  # Every preceding block in a ResNet enters via its post-block ReLU
+        if not chain:
+            return cur_l2
+        if len(chain) == 1 and not has_first_relu:
+            return cur_l2
+
+        # Precompute finite block matrices and local ReLU sectors once
+        prepared = []
+        any_tight_kv = False
+        for has_r, post_pre_vid, mf_in, meta in chain:
+            (x0, pre_vid, rb_kind, W1, a1, rho1, W2, a2, rho2,
+             Ws, a_s, skip_is_id, rho_s, in_shp, mid_shp, out_shp) = meta
+            n_in = int(np.prod(in_shp[1:]))
+            n_out = int(np.prod(out_shp[1:]))
+            A_1 = A_2 = A_s = None
+            if rb_kind == "conv":
+                A_1 = _conv_finite_matrix(W1, a1, in_shp, mid_shp)
+                A_2 = _conv_finite_matrix(W2, a2, mid_shp, out_shp)
+                if skip_is_id and n_in == n_out:
+                    A_s = torch.eye(n_out, dtype=torch.float64, device=self.dev)
+                elif Ws is not None:
+                    A_s = _conv_finite_matrix(Ws, a_s, in_shp, out_shp)
+            elif rb_kind == "mm":
+                A_1 = W1.double().T
+                A_2 = W2.double().T
+                if skip_is_id and n_in == n_out:
+                    A_s = torch.eye(n_out, dtype=torch.float64, device=self.dev)
+                elif Ws is not None:
+                    A_s = Ws.double().T
+            if A_1 is None or A_2 is None or A_s is None:
+                break
+            if not prepared and M_init.shape[0] != n_out:
+                break
+            alp_b_a, bet_b_a, _, alp_b_k, bet_b_k, _ = self._local_relu_sectors(pre_vid)
+            if has_r and post_pre_vid is not None:
+                alp_r_a, bet_r_a, _, alp_r_k, bet_r_k, _ = self._local_relu_sectors(post_pre_vid)
+            else:
+                alp_r_a = bet_r_a = alp_r_k = bet_r_k = None
+            if bool(((bet_b_k - alp_b_k) < (bet_b_a - alp_b_a) - 1e-3).any()):
+                any_tight_kv = True
+            if has_r and alp_r_k is not None and bool(((bet_r_k - alp_r_k) < (bet_r_a - alp_r_a) - 1e-3).any()):
+                any_tight_kv = True
+            prepared.append({
+                "has_r": has_r, "mf_in": mf_in, "x0": x0, "rho1": rho1, "rho2": rho2, "rho_s": rho_s,
+                "A_s": A_s, "A_1": A_1, "A_2": A_2,
+                "alp_b_a": alp_b_a, "bet_b_a": bet_b_a, "alp_b_k": alp_b_k, "bet_b_k": bet_b_k,
+                "alp_r_a": alp_r_a, "bet_r_a": bet_r_a, "alp_r_k": alp_r_k, "bet_r_k": bet_r_k,
+            })
+        if not prepared:
+            return cur_l2
+
+        if joint_steps is None:
+            joint_steps = (16 if is_cuda else 6) if len(prepared) >= 3 else 0
+
+        l2_best = cur_l2.clone()
+
+        def _run_pass(use_kv_sectors: bool):
+            M = M_init
+            specs = []
+            err_acc = {kk: torch.zeros((), dtype=torch.float64, device=self.dev) for kk in (KE1, KE2, K64)}
+            for item in prepared:
+                A_s, A_1, A_2 = item["A_s"], item["A_1"], item["A_2"]
+                has_r, mf_in = item["has_r"], item["mf_in"]
+                ar = item["alp_r_k"] if use_kv_sectors else item["alp_r_a"]
+                br = item["bet_r_k"] if use_kv_sectors else item["bet_r_a"]
+                ab = item["alp_b_k"] if use_kv_sectors else item["alp_b_a"]
+                bb = item["bet_b_k"] if use_kv_sectors else item["bet_b_a"]
+                n_max = max(A_s.shape[0], A_s.shape[1])
+                n_steps = (45 if n_max <= 4096 else (35 if n_max <= 8192 else 28)) if is_cuda else 12
+                try:
+                    M_next, L_in, L_mid, L_out, tr_opt, tb_opt = _bwd_eclipse_relu_block(
+                        M, A_s, A_1, A_2,
+                        has_post_relu=has_r, steps=n_steps,
+                        alpha_r=ar, beta_r=br, alpha_b=ab, beta_b=bb,
+                        return_params=True, matrix_free_in=mf_in,
+                    )
+                except RuntimeError:
+                    break
+                if not (math.isfinite(L_in) and math.isfinite(L_mid) and math.isfinite(L_out)):
+                    break
+                l2_x0 = get_l2(item["x0"])
+                l2_best[KV] = torch.minimum(l2_best[KV], l2_x0[KV] * L_in)
+                if not use_kv_sectors:
+                    for kk in (KE1, KE2, K64):
+                        err_acc[kk] = err_acc[kk] + L_mid * item["rho1"][kk] + L_out * (item["rho2"][kk] + item["rho_s"][kk])
+                        l2_best[kk] = torch.minimum(l2_best[kk], l2_x0[kk] * L_in + err_acc[kk])
+                r_part = _eclipse_partition_sectors(A_s.shape[0], ar, br, self.dev) if has_r else None
+                b_part = _eclipse_partition_sectors(A_1.shape[0], ab, bb, self.dev)
+                specs.append({
+                    "A_s": A_s, "A_1": A_1, "A_2": A_2, "has_post_relu": has_r,
+                    "r_part": r_part, "b_part": b_part, "tr_init": tr_opt, "tb_init": tb_opt,
+                    "matrix_free_in": mf_in, "item": item,
+                })
+                M = M_next
+                if M is None:
+                    break
+
+            # End-to-end joint multi-block refinement across the full chain
+            if len(specs) >= 2 and joint_steps > 0:
+                try:
+                    joint_res = _bwd_eclipse_chain_joint(M_init, specs, steps=joint_steps)
+                except RuntimeError:
+                    joint_res = None
+                if joint_res is not None:
+                    err_j = {kk: torch.zeros((), dtype=torch.float64, device=self.dev) for kk in (KE1, KE2, K64)}
+                    for sp, (L_in, L_mid, L_out) in zip(specs, joint_res):
+                        it = sp["item"]
+                        l2_x0 = get_l2(it["x0"])
+                        l2_best[KV] = torch.minimum(l2_best[KV], l2_x0[KV] * L_in)
+                        if not use_kv_sectors:
+                            for kk in (KE1, KE2, K64):
+                                err_j[kk] = err_j[kk] + L_mid * it["rho1"][kk] + L_out * (it["rho2"][kk] + it["rho_s"][kk])
+                                l2_best[kk] = torch.minimum(l2_best[kk], l2_x0[kk] * L_in + err_j[kk])
+
+        # Pass 1: arbitrary-pair dead/active sectors (valid for all channels KV, KE1, KE2, K64)
+        _run_pass(use_kv_sectors=False)
+        # Pass 2: centered-point local sectors specifically for KV when strictly tighter
+        if float(cur_l2[KV].item()) > 0.0 and any_tight_kv:
+            _run_pass(use_kv_sectors=True)
+        return l2_best
+
+    def _find_downstream_fc_channel_weights(self, vid, n_channels: int):
+        """If `vid` feeds a constant-weight 2D `matmul` (`fc`) through shape-preserving
+        views, return normalized positive channel weights `d_vec` of shape `(n_channels,)`
+        for anisotropic ECLIPSE pullback, else `None`."""
+        torch = _torch()
+        k = self.k
+        cur = vid
+        for _ in range(4):
+            cons = k.consumers(cur)
+            if len(cons) != 1:
+                return None
+            cn = cons[0]
+            if cn.op in ("reshape", "cast"):
+                cur = cn.outputs[0]
+                continue
+            if cn.op == "matmul" and len(cn.inputs) == 2 and cn.inputs[0] == cur and k.values[cn.inputs[1]].kind == "const":
+                W = self.c0.get(cn.inputs[1])
+                if W is None:
+                    v_w = k.values[cn.inputs[1]]
+                    if v_w.data is None:
+                        return None
+                    W = torch.as_tensor(np.asarray(v_w.data, dtype=np.float64), device=self.dev)
+                else:
+                    W = W.double()
+                if W.dim() == 2 and int(W.shape[0]) == n_channels:
+                    w_mag = W.norm(dim=1)
+                    mean_m = float(w_mag.mean().item())
+                    if mean_m <= 1e-12:
+                        return None
+                    d_vec = (w_mag / mean_m).clamp(0.35, 3.0)
+                    if float((d_vec.max() / d_vec.min()).item()) >= 1.15:
+                        return d_vec
+            return None
+        return None
+
     def _l2_node(self, k, n, fb_o, cvals, fl2):
         """Certified L2 norm propagation [5] through one canonical node `n`."""
         torch = _torch()
@@ -733,7 +2734,13 @@ class BacksubAnalyzer:
             if i0 is not None and k.values[i0].kind != "const":
                 l2_op = get_l2(i0)
                 if op == "relu" and i0 in self._lin_src:
-                    self._relu_src[o] = self._lin_src[i0]
+                    self._relu_src[o] = self._lin_src[i0] + (i0,)
+                if op == "relu" and i0 in self._stage_block_src:
+                    self._stage_relu_src[o] = self._stage_block_src[i0]
+                if op == "relu" and i0 in self._eclipse_blk:
+                    self._eclipse_relu[o] = self._eclipse_blk[i0] + (i0,)
+                if op in ("reshape", "cast") and i0 in self.l2_weighted:
+                    self.l2_weighted[o] = self.l2_weighted[i0]
             else:
                 l2_op = torch.zeros(5, dtype=torch.float64, device=self.dev)
         elif op == "broadcast_to":
@@ -760,12 +2767,186 @@ class BacksubAnalyzer:
                     if k.values[i].kind != "const":
                         non_const.append(i)
             l2_op = tot * (1.0 + 1e-12)
-            # Propagate conv/linear source metadata through constant bias add
+            # Propagate conv/linear/resblock/stage source metadata through constant bias add
             if op == "add" and len(non_const) == 1:
                 if non_const[0] in self._conv_src:
                     self._conv_src[o] = self._conv_src[non_const[0]]
                 if non_const[0] in self._lin_src:
                     self._lin_src[o] = self._lin_src[non_const[0]]
+                if non_const[0] in self._res_block_src:
+                    self._res_block_src[o] = self._res_block_src[non_const[0]]
+                if non_const[0] in self._stage_block_src:
+                    self._stage_block_src[o] = self._stage_block_src[non_const[0]]
+                if non_const[0] in self._eclipse_blk:
+                    self._eclipse_blk[o] = self._eclipse_blk[non_const[0]]
+            # Residual block LipSDP-Neuron (2D Fourier for arbitrary spatial size + finite-grid
+            # local sector-bounded LipSDP + 2-block chained 2D Fourier LipSDP across stages):
+            #   y = A_s x0 + A_2 relu(A_1 x0)   (identity skip A_s=I or projection skip A_s=W_s)
+            elif op == "add" and len(non_const) == 2:
+                b0, b1 = non_const[0], non_const[1]
+                rb_pair = None
+                if b0 in self._res_block_src:
+                    rb_pair = (self._res_block_src[b0], b1)
+                elif b1 in self._res_block_src:
+                    rb_pair = (self._res_block_src[b1], b0)
+                if rb_pair is not None:
+                    rb_meta, skip_vid = rb_pair
+                    x0, pre_vid, rb_kind, W1, a1, rho1, W2, a2, rho2 = rb_meta
+                    skip_ok = False
+                    skip_is_id = (skip_vid == x0)
+                    skip_lin = None
+                    rho_s = torch.zeros(5, dtype=torch.float64, device=self.dev)
+                    if skip_is_id:
+                        skip_ok = True
+                    elif skip_vid in self._lin_src and self._lin_src[skip_vid][0] == x0 and self._lin_src[skip_vid][1] == rb_kind:
+                        skip_lin = self._lin_src[skip_vid]
+                        rho_s = skip_lin[4]
+                        skip_ok = True
+                    if skip_ok:
+                        in_shp = tuple(k.values[x0].shape)
+                        mid_shp = tuple(k.values[pre_vid].shape)
+                        Ws_rec = skip_lin[2] if skip_lin is not None else None
+                        as_rec = skip_lin[3] if skip_lin is not None else None
+                        if rb_kind == "conv" and W1.dim() == 4 and W2.dim() == 4:
+                            self._stage_block_src[o] = (
+                                x0, W1, a1, W2, a2, Ws_rec, as_rec, skip_is_id
+                            )
+                        self._eclipse_blk[o] = (
+                            x0, pre_vid, rb_kind, W1, a1, rho1, W2, a2, rho2,
+                            Ws_rec, as_rec, skip_is_id, rho_s, in_shp, mid_shp, out_shape,
+                        )
+                        l2_x0 = get_l2(x0)
+                        has_any_l2 = bool((l2_x0[[KV, KE1, KE2, K64]] > 0).any())
+
+                        def _apply_rb_lip(cur_l2, lip_v, sig2_v):
+                            if not math.isfinite(lip_v):
+                                return cur_l2
+                            l2_rb = cur_l2.clone()
+                            l2_rb[KV] = torch.minimum(l2_rb[KV], l2_x0[KV] * lip_v)
+                            for kk in (KE1, KE2, K64):
+                                l2_rb[kk] = torch.minimum(
+                                    l2_rb[kk],
+                                    l2_x0[kk] * lip_v + sig2_v * rho1[kk] + rho2[kk] + rho_s[kk],
+                                )
+                            if float(l2_x0[KD].item()) == 0.0 and float(rho1[KD].item()) == 0.0:
+                                l2_rb[KD] = torch.minimum(l2_rb[KD], rho2[KD] + rho_s[KD])
+                            return l2_rb
+
+                        # (A) Exact 2D Fourier-domain LipSDP-Neuron for ALL 2D conv ResBlocks (arbitrary H, W)
+                        if has_any_l2 and rb_kind == "conv" and W1.dim() == 4 and W2.dim() == 4:
+                            fkey = ("resblock_fourier_lipsdp", n.id, x0, skip_vid)
+                            fval = self._spec_cache.get(fkey)
+                            if fval is None:
+                                gkey = (
+                                    _tensor_fp_key(W1), tuple(sorted((k_, str(v_)) for k_, v_ in a1.items())),
+                                    _tensor_fp_key(W2), tuple(sorted((k_, str(v_)) for k_, v_ in a2.items())),
+                                    _tensor_fp_key(Ws_rec),
+                                    tuple(sorted((k_, str(v_)) for k_, v_ in (as_rec or {}).items())),
+                                    bool(skip_is_id),
+                                )
+                                fval = _GLOBAL_FOURIER_CACHE.get(gkey)
+                                if fval is None:
+                                    f_steps = 16 if getattr(self, "_rt_fast_l2", False) else (48 if self.dev.type == "cuda" else 12)
+                                    fval = _conv_fourier_lipsdp(
+                                        W1, a1, W2, a2,
+                                        Ws=Ws_rec,
+                                        a_s=as_rec,
+                                        skip_is_id=skip_is_id,
+                                        steps=f_steps,
+                                    )
+                                    _GLOBAL_FOURIER_CACHE[gkey] = fval
+                                self._spec_cache[fkey] = fval
+                            l2_op = _apply_rb_lip(l2_op, fval[0], fval[1])
+
+                        # (B) Finite-grid LipSDP (up to 8192 on CUDA) with exact local dead/active & centered-point sectors
+                        lim = 8192 if self.dev.type == "cuda" else 512
+                        n_in = int(np.prod(in_shp[1:])) if len(in_shp) >= 2 else int(np.prod(in_shp) or 1)
+                        n_mid = int(np.prod(mid_shp[1:])) if len(mid_shp) >= 2 else int(np.prod(mid_shp) or 1)
+                        n_out = int(np.prod(out_shape[1:])) if len(out_shape) >= 2 else int(np.prod(out_shape) or 1)
+                        batch_ok = (len(in_shp) >= 2 and int(in_shp[0]) == 1 and int(out_shape[0]) == 1)
+                        if (not getattr(self, "_rt_fast_l2", False)) and has_any_l2 and batch_ok and max(n_in, n_mid, n_out) <= lim and min(n_in, n_mid, n_out) > 0:
+                            alp_arb, bet_arb, has_tight_arb, alp_kv, bet_kv, has_tight_kv = \
+                                self._local_relu_sectors(pre_vid)
+                            A_1 = A_2 = A_s = None
+                            n_ch = None
+                            need_mats = has_tight_arb or has_tight_kv or (("resblock_lipsdp", n.id, x0, skip_vid) not in self._spec_cache)
+                            if need_mats:
+                                if rb_kind == "conv":
+                                    A_1 = _conv_finite_matrix(W1, a1, in_shp, mid_shp)
+                                    A_2 = _conv_finite_matrix(W2, a2, mid_shp, out_shape)
+                                    if skip_is_id and n_in == n_out:
+                                        A_s = torch.eye(n_out, dtype=torch.float64, device=self.dev)
+                                    elif skip_lin is not None:
+                                        A_s = _conv_finite_matrix(skip_lin[2], skip_lin[3], in_shp, out_shape)
+                                    n_ch = int(mid_shp[1]) if len(mid_shp) >= 3 else None
+                                elif rb_kind == "mm":
+                                    A_1 = W1.double().T
+                                    A_2 = W2.double().T
+                                    if skip_is_id and n_in == n_out:
+                                        A_s = torch.eye(n_out, dtype=torch.float64, device=self.dev)
+                                    elif skip_lin is not None:
+                                        A_s = skip_lin[2].double().T
+                            n_steps = (36 if max(n_in, n_mid, n_out) <= 4096 else 28) if self.dev.type == "cuda" else 12
+                            if has_tight_arb and A_1 is not None and A_2 is not None and A_s is not None:
+                                rb_val = _lipsdp_block_norm(
+                                    A_s, A_1, A_2, steps=n_steps, n_channels=n_ch,
+                                    alpha_vec=alp_arb, beta_vec=bet_arb,
+                                )
+                            else:
+                                rb_key = ("resblock_lipsdp", n.id, x0, skip_vid)
+                                rb_val = self._spec_cache.get(rb_key)
+                                if rb_val is None:
+                                    if A_1 is not None and A_2 is not None and A_s is not None:
+                                        rb_val = _lipsdp_block_norm(A_s, A_1, A_2, steps=n_steps, n_channels=n_ch)
+                                    else:
+                                        rb_val = (math.inf, math.inf)
+                                    self._spec_cache[rb_key] = rb_val
+                            l2_op = _apply_rb_lip(l2_op, rb_val[0], rb_val[1])
+                            # Centered-point sector [alp_kv, bet_kv] specifically for KV
+                            if (float(l2_x0[KV].item()) > 0.0 and has_tight_kv
+                                    and A_1 is not None and A_2 is not None and A_s is not None
+                                    and bool(((bet_kv - alp_kv) < (bet_arb - alp_arb) - 1e-3).any())):
+                                lip_kv, _ = _lipsdp_block_norm(
+                                    A_s, A_1, A_2, steps=n_steps, n_channels=n_ch,
+                                    alpha_vec=alp_kv, beta_vec=bet_kv,
+                                )
+                                if math.isfinite(lip_kv):
+                                    l2_k = l2_op.clone()
+                                    l2_k[KV] = torch.minimum(l2_k[KV], l2_x0[KV] * lip_kv)
+                                    l2_op = l2_k
+
+                        # (C) 2-block cross-block diagonal channel scaling + chained 2D Fourier LipSDP (KV)
+                        if (rb_kind == "conv" and skip_is_id and W1.dim() == 4 and W2.dim() == 4
+                                and x0 in self._stage_relu_src):
+                            x0_prev, Wp1, ap1, Wp2, ap2, Wsp1, asp1, skp1_id = self._stage_relu_src[x0]
+                            l2_prev = get_l2(x0_prev)
+                            if float(l2_prev[KV].item()) > 0.0:
+                                ckey = ("stage_fourier_chain", n.id, x0_prev)
+                                lip_chain = self._spec_cache.get(ckey)
+                                if lip_chain is None:
+                                    lip_diag, _ = _conv_fourier_diag_scaled_2blk(
+                                        Wp1, ap1, Wp2, ap2, Wsp1, asp1, skp1_id,
+                                        W1, a1, W2, a2, steps=24,
+                                    )
+                                    lip_3r = _conv_fourier_chained_lipsdp(
+                                        Wp1, ap1, Wp2, ap2, Wsp1, asp1, skp1_id,
+                                        W1, a1, W2, a2, steps=40 if self.dev.type == "cuda" else 10,
+                                    )
+                                    lip_chain = min(lip_diag, lip_3r)
+                                    self._spec_cache[ckey] = lip_chain
+                                if math.isfinite(lip_chain):
+                                    l2_ch = l2_op.clone()
+                                    l2_ch[KV] = torch.minimum(l2_ch[KV], l2_prev[KV] * lip_chain)
+                                    l2_op = l2_ch
+
+                        # (D) Compact 2-block finite-grid Backward ECLIPSE on deep blocks (n <= 4096)
+                        if has_any_l2 and batch_ok and max(n_in, n_mid, n_out) <= (4096 if self.dev.type == "cuda" else 256) \
+                                and x0 in self._eclipse_relu:
+                            l2_op = self._apply_eclipse_chain(
+                                l2_op, torch.eye(n_out, dtype=torch.float64, device=self.dev),
+                                o, has_first_relu=False, max_blocks=2, get_l2=get_l2,
+                                joint_steps=0, allow_wide_in=False,
+                            )
         elif op == "mul":
             non_const = [i for i in n.inputs if i is not None and k.values[i].kind != "const"]
             if len(non_const) == 1:
@@ -798,7 +2979,7 @@ class BacksubAnalyzer:
                 # Positive diagonal ReLU-commuting block scaling: W2 D^-1 relu(D W1)
                 rsrc = self._relu_src.get(i0)
                 if rsrc is not None and rsrc[1] == "mm" and W.dim() == 2 and bf == 1.0:
-                    x0, _, W1, _, rho1 = rsrc
+                    x0, _, W1, _, rho1, pre_vid = rsrc
                     if W1.dim() == 2 and W1.shape[1] == W.shape[0]:
                         bkey = ("mm_relu_mm", n.id, x0)
                         bval = self._spec_cache.get(bkey)
@@ -818,6 +2999,10 @@ class BacksubAnalyzer:
                             self._spec_cache[bkey] = bval
                         l2_blk = get_l2(x0) * bval[0] + rho1 * bval[1]
                         l2_op = torch.minimum(l2_op, l2_blk)
+                        self._res_block_src[o] = (
+                            x0, pre_vid, "mm", W1, None, rho1, W, None,
+                            torch.zeros(5, dtype=torch.float64, device=self.dev),
+                        )
                 if W.dim() == 2 and bf == 1.0:
                     self._lin_src[o] = (i0, "mm", W, None,
                                         torch.zeros(5, dtype=torch.float64, device=self.dev))
@@ -832,41 +3017,99 @@ class BacksubAnalyzer:
                         sig = _mat_spectral_norm(W)
                     self._spec_cache[key] = sig
                 l2_op = get_l2(i1) * sig
+            elif not c0_is and not c1_is:
+                # Bilinear matmul (e.g. Q @ K^T, P @ V):
+                # ||A1 B1 - A2 B2||_F <= max_b ||A1_b||_2 ||B1 - B2||_F + max_b ||B2_b||_2 ||A1 - A2||_F
+                # where ||A1_b||_2 <= ||A_mid_b||_2 + ||A_rad_b||_F (sound for any A1 in [al, ah]).
+                al, ah = self._range_any(i0)
+                bl, bh = self._range_any(i1)
+                if al.dim() >= 2 and bl.dim() >= 2:
+                    def _max_slice_spec(lo_t, hi_t):
+                        mid = 0.5 * (lo_t + hi_t)
+                        rad = 0.5 * (hi_t - lo_t)
+                        m2 = mid.reshape(-1, mid.shape[-2], mid.shape[-1])
+                        r2 = rad.reshape(-1, rad.shape[-2], rad.shape[-1])
+                        # Fast sound upper bound on spectral norm per slice via 1-norm/inf-norm & exact SVD
+                        sv = torch.linalg.svdvals(m2)
+                        s_mid = sv[..., 0]
+                        s_rad = r2.flatten(1).norm(dim=1)
+                        return float((s_mid + s_rad).amax().item()) * (1.0 + 1e-11)
+                    sa = _max_slice_spec(al, ah)
+                    sb = _max_slice_spec(bl, bh)
+                    l2_op = get_l2(i1) * sa + get_l2(i0) * sb
         elif op == "conv":
             i0, i1 = n.inputs[0], n.inputs[1]
             if k.values[i1].kind == "const":
                 W = self.c0[i1].double()
+                in_shp = tuple(k.values[i0].shape)
                 key = ("conv", i1, tuple(a["stride"]), tuple(a["pads"]),
-                       tuple(a["dilation"]), int(a.get("groups", 1)))
+                       tuple(a["dilation"]), int(a.get("groups", 1)), in_shp, out_shape)
                 sig = self._spec_cache.get(key)
                 if sig is None:
-                    sig = _conv_spectral_norm(W, a)
+                    sig_inf = _conv_spectral_norm(W, a)
+                    sig_fin = _conv_finite_spectral_norm(W, a, in_shp, out_shape)
+                    sig = min(sig_inf, sig_fin)
                     self._spec_cache[key] = sig
                 if math.isfinite(sig):
                     l2_op = get_l2(i0) * sig
-                # Positive diagonal ReLU-commuting block scaling for conv -> relu -> conv
+                # Positive diagonal ReLU-commuting block scaling + finite/Fourier LipSDP for conv -> relu -> conv
                 rsrc = self._relu_src.get(i0)
                 if rsrc is not None and rsrc[1] == "conv" and int(a.get("groups", 1)) == 1:
-                    x0, _, W1, a1, rho1 = rsrc
+                    x0, _, W1, a1, rho1, pre_vid = rsrc
                     if W1.dim() == W.dim() and int(a1.get("groups", 1)) == 1 \
                             and W1.shape[0] == W.shape[1]:
-                        bkey = ("conv_relu_conv", n.id, x0)
-                        bval = self._spec_cache.get(bkey)
-                        if bval is None:
-                            C = W1.shape[0]
-                            r1 = W1.reshape(C, -1).norm(dim=1).clamp(min=1e-6)
-                            r2 = W.transpose(0, 1).reshape(C, -1).norm(dim=1).clamp(min=1e-6)
-                            d = (r2 / r1).sqrt().clamp(1e-4, 1e4)
-                            sh1 = (C,) + (1,) * (W1.dim() - 1)
-                            sh2 = (1, C) + (1,) * (W.dim() - 2)
-                            s1 = _conv_spectral_norm(W1 * d.reshape(sh1), a1)
-                            s2 = _conv_spectral_norm(W / d.reshape(sh2), a)
-                            dmax = float(d.max().item())
-                            bval = (s1 * s2, s2 * dmax)
-                            self._spec_cache[bkey] = bval
-                        if math.isfinite(bval[0]):
-                            l2_blk = get_l2(x0) * bval[0] + rho1 * bval[1]
-                            l2_op = l2_blk if l2_op is None else torch.minimum(l2_op, l2_blk)
+                        l2_x0 = get_l2(x0)
+                        has_any_l2 = bool((l2_x0[[KV, KE1, KE2, K64]] > 0).any())
+                        if has_any_l2:
+                            bkey = ("conv_relu_conv", n.id, x0)
+                            bval = self._spec_cache.get(bkey)
+                            if bval is None:
+                                C = W1.shape[0]
+                                r1 = W1.reshape(C, -1).norm(dim=1).clamp(min=1e-6)
+                                r2 = W.transpose(0, 1).reshape(C, -1).norm(dim=1).clamp(min=1e-6)
+                                sh1 = (C,) + (1,) * (W1.dim() - 1)
+                                sh2 = (1, C) + (1,) * (W.dim() - 2)
+                                x0_shp = tuple(k.values[x0].shape)
+                                best_pair = (math.inf, math.inf)
+                                for p_exp in (0.25, 0.5, 0.75):
+                                    d = (r2 / r1).pow(p_exp).clamp(1e-4, 1e4)
+                                    W1d = W1 * d.reshape(sh1)
+                                    W2d = W / d.reshape(sh2)
+                                    s1 = min(_conv_spectral_norm(W1d, a1), _conv_finite_spectral_norm(W1d, a1, x0_shp, in_shp))
+                                    s2 = min(_conv_spectral_norm(W2d, a), _conv_finite_spectral_norm(W2d, a, in_shp, out_shape))
+                                    cand = (s1 * s2, s2 * float(d.max().item()))
+                                    if cand[0] < best_pair[0]:
+                                        best_pair = cand
+                                sdp_pair = (math.inf, math.inf)
+                                lim = 4096 if self.dev.type == "cuda" else 512
+                                n0 = int(np.prod(x0_shp[1:])) if len(x0_shp) >= 2 else 0
+                                nm = int(np.prod(in_shp[1:])) if len(in_shp) >= 2 else 0
+                                no = int(np.prod(out_shape[1:])) if len(out_shape) >= 2 else 0
+                                if len(x0_shp) >= 3 and int(x0_shp[0]) == 1 and max(n0, nm, no) <= lim and min(n0, nm, no) > 0:
+                                    A_1 = _conv_finite_matrix(W1, a1, x0_shp, in_shp)
+                                    A_2 = _conv_finite_matrix(W, a, in_shp, out_shape)
+                                    if A_1 is not None and A_2 is not None:
+                                        A_z = torch.zeros((no, n0), dtype=torch.float64, device=self.dev)
+                                        sdp_pair = _lipsdp_block_norm(A_z, A_1, A_2, steps=10, n_channels=C)
+                                elif W1.dim() == 4 and W.dim() == 4:
+                                    sdp_pair = _conv_fourier_lipsdp(
+                                        W1, a1, W, a, Ws=None, skip_is_id=False, steps=8
+                                    )
+                                bval = (best_pair[0], best_pair[1], sdp_pair[0], sdp_pair[1])
+                                self._spec_cache[bkey] = bval
+                            if math.isfinite(bval[0]):
+                                l2_blk = l2_x0 * bval[0] + rho1 * bval[1]
+                                l2_op = l2_blk if l2_op is None else torch.minimum(l2_op, l2_blk)
+                            if math.isfinite(bval[2]) and l2_op is not None:
+                                l2_s = l2_op.clone()
+                                l2_s[KV] = torch.minimum(l2_s[KV], l2_x0[KV] * bval[2])
+                                for kk in (KE1, KE2, K64):
+                                    l2_s[kk] = torch.minimum(l2_s[kk], l2_x0[kk] * bval[2] + rho1[kk] * bval[3])
+                                l2_op = l2_s
+                        self._res_block_src[o] = (
+                            x0, pre_vid, "conv", W1, a1, rho1, W, a,
+                            torch.zeros(5, dtype=torch.float64, device=self.dev),
+                        )
                 self._conv_src[o] = (i0, i1, a, torch.zeros(5, dtype=torch.float64, device=self.dev))
                 self._lin_src[o] = (i0, "conv", W, a,
                                     torch.zeros(5, dtype=torch.float64, device=self.dev))
@@ -883,44 +3126,127 @@ class BacksubAnalyzer:
                 W = self.c0[c_w_id].double()
                 shp_s = (-1,) + (1,) * (W.dim() - 1)
                 W_f = W * s_bn.reshape(shp_s)
-                key = ("conv_bn", c_w_id, n.id)
+                c_in_shp = tuple(k.values[c_in].shape)
+                key = ("conv_bn", c_w_id, n.id, c_in_shp, out_shape)
                 sig_f = self._spec_cache.get(key)
                 if sig_f is None:
-                    sig_f = _conv_spectral_norm(W_f, c_a)
+                    sig_inf = _conv_spectral_norm(W_f, c_a)
+                    sig_fin = _conv_finite_spectral_norm(W_f, c_a, c_in_shp, out_shape)
+                    sig_f = min(sig_inf, sig_fin)
                     self._spec_cache[key] = sig_f
                 if math.isfinite(sig_f):
                     l2_folded = get_l2(c_in) * sig_f + c_inj_l2 * s_max
                     l2_op = torch.minimum(l2_op, l2_folded)
-                # Diagonal ReLU-commuting block scaling on (conv1+bn1) -> relu -> (conv2+bn2)
+                # Diagonal ReLU-commuting block scaling + finite/Fourier LipSDP on (conv1+bn1) -> relu -> (conv2+bn2)
                 rsrc = self._relu_src.get(c_in)
                 if rsrc is not None and rsrc[1] == "conv" and int(c_a.get("groups", 1)) == 1:
-                    x0, _, W1, a1, rho1 = rsrc
+                    x0, _, W1, a1, rho1, pre_vid = rsrc
                     if W1.dim() == W_f.dim() and int(a1.get("groups", 1)) == 1 \
                             and W1.shape[0] == W_f.shape[1]:
-                        bkey = ("conv_relu_convbn", n.id, x0)
-                        bval = self._spec_cache.get(bkey)
-                        if bval is None:
-                            C = W1.shape[0]
-                            r1 = W1.reshape(C, -1).norm(dim=1).clamp(min=1e-6)
-                            r2 = W_f.transpose(0, 1).reshape(C, -1).norm(dim=1).clamp(min=1e-6)
-                            d = (r2 / r1).sqrt().clamp(1e-4, 1e4)
-                            sh1 = (C,) + (1,) * (W1.dim() - 1)
-                            sh2 = (1, C) + (1,) * (W_f.dim() - 2)
-                            s1 = _conv_spectral_norm(W1 * d.reshape(sh1), a1)
-                            s2 = _conv_spectral_norm(W_f / d.reshape(sh2), c_a)
-                            dmax = float(d.max().item())
-                            bval = (s1 * s2, s2 * dmax)
-                            self._spec_cache[bkey] = bval
-                        if math.isfinite(bval[0]):
-                            l2_blk = get_l2(x0) * bval[0] + rho1 * bval[1] + c_inj_l2 * s_max
-                            l2_op = torch.minimum(l2_op, l2_blk)
+                        l2_x0 = get_l2(x0)
+                        has_any_l2 = bool((l2_x0[[KV, KE1, KE2, K64]] > 0).any())
+                        if has_any_l2:
+                            bkey = ("conv_relu_convbn", n.id, x0)
+                            bval = self._spec_cache.get(bkey)
+                            if bval is None:
+                                C = W1.shape[0]
+                                r1 = W1.reshape(C, -1).norm(dim=1).clamp(min=1e-6)
+                                r2 = W_f.transpose(0, 1).reshape(C, -1).norm(dim=1).clamp(min=1e-6)
+                                sh1 = (C,) + (1,) * (W1.dim() - 1)
+                                sh2 = (1, C) + (1,) * (W_f.dim() - 2)
+                                x0_shp = tuple(k.values[x0].shape)
+                                best_pair = (math.inf, math.inf)
+                                for p_exp in (0.25, 0.5, 0.75):
+                                    d = (r2 / r1).pow(p_exp).clamp(1e-4, 1e4)
+                                    W1d = W1 * d.reshape(sh1)
+                                    W2d = W_f / d.reshape(sh2)
+                                    s1 = min(_conv_spectral_norm(W1d, a1), _conv_finite_spectral_norm(W1d, a1, x0_shp, c_in_shp))
+                                    s2 = min(_conv_spectral_norm(W2d, c_a), _conv_finite_spectral_norm(W2d, c_a, c_in_shp, out_shape))
+                                    cand = (s1 * s2, s2 * float(d.max().item()))
+                                    if cand[0] < best_pair[0]:
+                                        best_pair = cand
+                                sdp_pair = (math.inf, math.inf)
+                                lim = 4096 if self.dev.type == "cuda" else 512
+                                n0 = int(np.prod(x0_shp[1:])) if len(x0_shp) >= 2 else 0
+                                nm = int(np.prod(c_in_shp[1:])) if len(c_in_shp) >= 2 else 0
+                                no = int(np.prod(out_shape[1:])) if len(out_shape) >= 2 else 0
+                                if len(x0_shp) >= 3 and int(x0_shp[0]) == 1 and max(n0, nm, no) <= lim and min(n0, nm, no) > 0:
+                                    A_1 = _conv_finite_matrix(W1, a1, x0_shp, c_in_shp)
+                                    A_2 = _conv_finite_matrix(W_f, c_a, c_in_shp, out_shape)
+                                    if A_1 is not None and A_2 is not None:
+                                        A_z = torch.zeros((no, n0), dtype=torch.float64, device=self.dev)
+                                        sdp_pair = _lipsdp_block_norm(A_z, A_1, A_2, steps=10, n_channels=C)
+                                elif W1.dim() == 4 and W_f.dim() == 4:
+                                    sdp_pair = _conv_fourier_lipsdp(
+                                        W1, a1, W_f, c_a, Ws=None, skip_is_id=False, steps=8
+                                    )
+                                bval = (best_pair[0], best_pair[1], sdp_pair[0], sdp_pair[1])
+                                self._spec_cache[bkey] = bval
+                            if math.isfinite(bval[0]):
+                                l2_blk = l2_x0 * bval[0] + rho1 * bval[1] + c_inj_l2 * s_max
+                                l2_op = torch.minimum(l2_op, l2_blk)
+                            if math.isfinite(bval[2]):
+                                l2_s = l2_op.clone()
+                                l2_s[KV] = torch.minimum(l2_s[KV], l2_x0[KV] * bval[2])
+                                for kk in (KE1, KE2, K64):
+                                    l2_s[kk] = torch.minimum(
+                                        l2_s[kk], l2_x0[kk] * bval[2] + rho1[kk] * bval[3] + c_inj_l2[kk] * s_max
+                                    )
+                                l2_op = l2_s
+                        self._res_block_src[o] = (
+                            x0, pre_vid, "conv", W1, a1, rho1, W_f, c_a, c_inj_l2 * s_max
+                        )
                 self._lin_src[o] = (c_in, "conv", W_f, c_a, c_inj_l2 * s_max)
         elif op == "max_pool":
             i0 = n.inputs[0]
-            _, k_, st, dil = self._pool_args(a)
+            p, k_, st, dil = self._pool_args(a)
             ov_h = math.ceil(k_[0] / st[0]) if dil[0] == 1 else k_[0]
             ov_w = math.ceil(k_[1] / st[1]) if dil[1] == 1 else k_[1]
-            l2_op = get_l2(i0) * math.sqrt(ov_h * ov_w)
+            fac_base = math.sqrt(ov_h * ov_w)
+            l2_in = get_l2(i0)
+            l2_op = l2_in * fac_base
+            # Local-stability weighted max_pool L2 bound:
+            # ||max_pool(x) - max_pool(x')||_2^2 <= sum_q m_q (x_q - x'_q)^2 <= (max_q m_q) ||x - x'||_2^2
+            # where m_q counts only windows in which pixel q is a feasible winner (hi_q >= max_{r in w} lo_r).
+            in_shp = tuple(k.values[i0].shape)
+            if (len(in_shp) == 4 and not a.get("ceil_mode", False)
+                    and bool((l2_in[[KV, KE1, KE2, K64]] > 0).any())):
+                F = torch.nn.functional
+
+                def _mp_local_fac(lo_t, hi_t):
+                    if not (bool(torch.isfinite(lo_t).all()) and bool(torch.isfinite(hi_t).all())):
+                        return fac_base
+                    N_, C_, H_, W_ = lo_t.shape
+                    lo_p = F.pad(lo_t.double(), p, value=-math.inf)
+                    hi_p = F.pad(hi_t.double(), p, value=-math.inf)
+                    Hp_, Wp_ = lo_p.shape[2], lo_p.shape[3]
+                    l_win = F.unfold(lo_p, k_, dilation=dil, stride=st)
+                    u_win = F.unfold(hi_p, k_, dilation=dil, stride=st)
+                    L_out = l_win.shape[-1]
+                    kw_tot = k_[0] * k_[1]
+                    l_w = l_win.reshape(N_, C_, kw_tot, L_out)
+                    u_w = u_win.reshape(N_, C_, kw_tot, L_out)
+                    best_lo = l_w.amax(dim=2, keepdim=True)
+                    tol = 1e-12 * (1.0 + best_lo.abs())
+                    feas = (u_w >= best_lo - tol).double().reshape(N_, C_ * kw_tot, L_out)
+                    # Fold feasible-window indicator back onto padded input pixels to count m_q
+                    counts = F.fold(feas, (Hp_, Wp_), k_, dilation=dil, stride=st)
+                    wl, wr, ht, hb = p
+                    h_end = Hp_ - hb if hb > 0 else Hp_
+                    w_end = Wp_ - wr if wr > 0 else Wp_
+                    counts_in = counts[:, :, ht:h_end, wl:w_end]
+                    max_m = float(counts_in.amax().item())
+                    return min(fac_base, math.sqrt(max(0.0, max_m)) * (1.0 + 1e-12))
+
+                lo_e, hi_e = self._exact_range_any(i0)
+                fac_kv = _mp_local_fac(lo_e, hi_e)
+                lo_p_, hi_p_ = self._range_any(i0)
+                fac_arb = _mp_local_fac(lo_p_, hi_p_)
+                l2_loc = l2_op.clone()
+                l2_loc[KV] = torch.minimum(l2_loc[KV], l2_in[KV] * fac_kv)
+                for kk in (KE1, KE2, K64):
+                    l2_loc[kk] = torch.minimum(l2_loc[kk], l2_in[kk] * fac_arb)
+                l2_op = l2_loc
         elif op == "avg_pool":
             i0 = n.inputs[0]
             p, k_, st, dil = self._pool_args(a)
@@ -928,19 +3254,105 @@ class BacksubAnalyzer:
             ov_w = math.ceil(k_[1] / st[1]) if dil[1] == 1 else k_[1]
             if (sum(p) == 0 or a.get("count_include_pad", False)) and not a.get("ceil_mode", False):
                 fac = math.sqrt((ov_h * ov_w) / (k_[0] * k_[1]))
+                pads_c = tuple(a.get("pads") or (0, 0, 0, 0))
+                ap_key = ("avg_pool_spec", k_, st, pads_c, dil)
+                sig_ap = self._spec_cache.get(ap_key)
+                if sig_ap is None:
+                    W_ap = torch.full(
+                        (1, 1, k_[0], k_[1]), 1.0 / (k_[0] * k_[1]),
+                        dtype=torch.float64, device=self.dev,
+                    )
+                    a_ap = {"stride": st, "pads": pads_c, "dilation": dil, "groups": 1}
+                    sig_ap = _conv_spectral_norm(W_ap, a_ap)
+                    self._spec_cache[ap_key] = sig_ap
+                if math.isfinite(sig_ap):
+                    fac = min(fac, sig_ap)
             else:
                 fac = math.sqrt(ov_h * ov_w)
             l2_op = get_l2(i0) * fac
+            # Fused Tail Joint Backward ECLIPSE (e.g. L2.1 -> L3.0 -> L3.1 -> L4.0 -> L4.1 -> ReLU -> avg_pool)
+            in_shp = tuple(k.values[i0].shape)
+            l2_i0 = get_l2(i0)
+            if (i0 in self._eclipse_relu and sum(p) == 0 and not a.get("ceil_mode", False)
+                    and len(in_shp) == 4 and int(in_shp[0]) == 1
+                    and bool((l2_i0[[KV, KE1, KE2, K64]] > 0).any())):
+                C_p, H_p, W_p = in_shp[1], in_shp[2], in_shp[3]
+                Ho_p, Wo_p = out_shape[2], out_shape[3]
+                n_in_p = C_p * H_p * W_p
+                lim_p = 8192 if self.dev.type == "cuda" else 512
+                if n_in_p <= lim_p and C_p * Ho_p * Wo_p <= lim_p:
+                    if Ho_p == 1 and Wo_p == 1 and k_ == (H_p, W_p):
+                        A_sp = torch.full((1, H_p * W_p), 1.0 / (H_p * W_p), dtype=torch.float64, device=self.dev)
+                    else:
+                        eye_sp = torch.eye(H_p * W_p, dtype=torch.float64, device=self.dev).reshape(H_p * W_p, 1, H_p, W_p)
+                        A_sp = torch.nn.functional.avg_pool2d(eye_sp, k_, stride=st).reshape(H_p * W_p, Ho_p * Wo_p).T
+                    M_pool = torch.kron(torch.eye(C_p, dtype=torch.float64, device=self.dev), A_sp.T @ A_sp)
+                    l2_op = self._apply_eclipse_chain(
+                        l2_op, M_pool, i0, has_first_relu=True, max_blocks=6, get_l2=get_l2,
+                    )
+                    if Ho_p == 1 and Wo_p == 1:
+                        d_fc = self._find_downstream_fc_channel_weights(o, C_p)
+                        if d_fc is not None:
+                            M_pool_d = torch.kron(torch.diag(d_fc * d_fc), A_sp.T @ A_sp)
+                            l2_d_init = l2_op * float(d_fc.max().item())
+                            l2_d = self._apply_eclipse_chain(
+                                l2_d_init, M_pool_d, i0, has_first_relu=True, max_blocks=6, get_l2=get_l2,
+                            )
+                            self.l2_weighted[o] = (d_fc, l2_d)
         elif op == "reduce_mean":
             i0 = n.inputs[0]
-            in_numel = int(np.prod(k.values[i0].shape) or 1)
-            M = max(1, in_numel // max(out_numel, 1))
-            l2_op = get_l2(i0) / math.sqrt(M) * (1.0 + 1e-12)
+            in_shp = tuple(k.values[i0].shape)
+            in_numel = int(np.prod(in_shp) or 1)
+            M_cnt = max(1, in_numel // max(out_numel, 1))
+            l2_op = get_l2(i0) / math.sqrt(M_cnt) * (1.0 + 1e-12)
+            # Fused Tail Joint Backward ECLIPSE through global mean pooling
+            l2_i0 = get_l2(i0)
+            lim_p = 8192 if self.dev.type == "cuda" else 512
+            if (i0 in self._eclipse_relu and len(in_shp) >= 2 and int(in_shp[0]) == 1
+                    and in_numel <= lim_p and out_numel <= lim_p
+                    and bool((l2_i0[[KV, KE1, KE2, K64]] > 0).any())):
+                axes = a.get("axes")
+                if axes is None:
+                    axes = tuple(range(len(in_shp)))
+                else:
+                    axes = tuple(ax % len(in_shp) for ax in axes)
+                exp_shp = tuple(1 if d in axes else in_shp[d] for d in range(len(in_shp)))
+                out_idx = torch.arange(out_numel, device=self.dev).reshape(exp_shp).expand(in_shp).reshape(-1)
+                A_pool = torch.zeros((out_numel, in_numel), dtype=torch.float64, device=self.dev)
+                A_pool[out_idx, torch.arange(in_numel, device=self.dev)] = 1.0 / M_cnt
+                M_pool = A_pool.T @ A_pool
+                l2_op = self._apply_eclipse_chain(
+                    l2_op, M_pool, i0, has_first_relu=True, max_blocks=6, get_l2=get_l2,
+                )
+                d_fc = self._find_downstream_fc_channel_weights(o, out_numel)
+                if d_fc is not None:
+                    M_pool_d = (A_pool.T * (d_fc * d_fc).unsqueeze(0)) @ A_pool
+                    l2_d_init = l2_op * float(d_fc.max().item())
+                    l2_d = self._apply_eclipse_chain(
+                        l2_d_init, M_pool_d, i0, has_first_relu=True, max_blocks=6, get_l2=get_l2,
+                    )
+                    self.l2_weighted[o] = (d_fc, l2_d)
         elif op == "reduce_sum":
             i0 = n.inputs[0]
             in_numel = int(np.prod(k.values[i0].shape) or 1)
             M = max(1, in_numel // max(out_numel, 1))
             l2_op = get_l2(i0) * math.sqrt(M) * (1.0 + 1e-12)
+        elif op == "gelu":
+            l2_op = get_l2(n.inputs[0]) * GELU_LIP * (1.0 + 1e-12)
+        elif op == "silu":
+            l2_op = get_l2(n.inputs[0]) * SILU_LIP * (1.0 + 1e-12)
+        elif op == "softmax":
+            # Jacobian diag(p) - p p^T is PSD with spectral norm <= 0.5 globally
+            l2_op = get_l2(n.inputs[0]) * 0.5 * (1.0 + 1e-12)
+        elif op in ("layer_norm", "rms_norm"):
+            i0 = n.inputs[0]
+            lo_n, hi_n = self._range_any(i0)
+            _, _, sl_n, _, _, _ = self._norm_ibp(n, [lo_n], [hi_n], [None] + list(cvals[1:]))
+            w_max = float(cvals[1].double().abs().max().item()) if len(cvals) > 1 and cvals[1] is not None else 1.0
+            sl_min = float(sl_n.amin().item())
+            if sl_min > 0.0 and math.isfinite(sl_min):
+                # Exact Jacobian spectral norm of LayerNorm/RMSNorm is <= ||w||_inf / min(sigma_eps)
+                l2_op = get_l2(i0) * (w_max / sl_min) * (1.0 + 1e-11)
 
         if l2_op is None:
             l2_op = elem_l2
@@ -989,7 +3401,7 @@ class BacksubAnalyzer:
                 continue
             lo_p, hi_p = self._range_any(inp)
             uns = ((lo_p < 0) & (hi_p > 0)).reshape(-1).nonzero().reshape(-1)
-            if uns.numel() > 0:
+            if uns.numel() > 0 and not (self._rt_fast_l2 and uns.numel() > 2048):
                 B_inp = self._tighten_rows(inp, self.ibnd[inp], uns,
                                            window=(self.window or None), cur_unit=u)
                 if inp in self.l2:
@@ -1019,18 +3431,37 @@ class BacksubAnalyzer:
                 B = self._cap_by_l2(B, self.l2[v])
             else:
                 B[KD] = torch.minimum(B[KD], B[KE1] + B[KE2])
+            if not self.exact_ref and bool((B[KD] == 0.0).all()):
+                e_min = torch.minimum(B[KE1], B[KE2])
+                B[KE1] = e_min
+                B[KE2] = e_min
+                if v in self.l2:
+                    le_min = torch.minimum(self.l2[v][KE1], self.l2[v][KE2])
+                    self.l2[v][KE1] = le_min
+                    self.l2[v][KE2] = le_min
+                    self.l2[v][KD] = 0.0
             self.bnd[v] = B
             if self.cut.get(v):
                 continue
             if mixing or merge or v in out_vals:
                 B = self._tighten(v, B, final=v in out_vals)
+                if not self.exact_ref and bool((B[KD] == 0.0).all()):
+                    e_min = torch.minimum(B[KE1], B[KE2])
+                    B[KE1] = e_min
+                    B[KE2] = e_min
                 if v in self.l2:
                     B = self._cap_by_l2(B, self.l2[v])
                     self.l2[v] = torch.minimum(
                         self.l2[v], B.reshape(5, -1).norm(dim=1) * (1.0 + 1e-12)
                     )
-                    self.l2[v][KD] = torch.minimum(self.l2[v][KD],
-                                                   self.l2[v][KE1] + self.l2[v][KE2])
+                    if not self.exact_ref and bool((B[KD] == 0.0).all()):
+                        le_min = torch.minimum(self.l2[v][KE1], self.l2[v][KE2])
+                        self.l2[v][KE1] = le_min
+                        self.l2[v][KE2] = le_min
+                        self.l2[v][KD] = 0.0
+                    else:
+                        self.l2[v][KD] = torch.minimum(self.l2[v][KD],
+                                                       self.l2[v][KE1] + self.l2[v][KE2])
                 else:
                     B[KD] = torch.minimum(B[KD], B[KE1] + B[KE2])
                 self.bnd[v] = B
@@ -1428,11 +3859,15 @@ class BacksubAnalyzer:
             elif op in ("exp", "log", "sqrt", "rsqrt", "reciprocal", "tanh", "sigmoid",
                         "erf", "sin", "cos", "gelu", "silu", "pow"):
                 fl, fh = self._exact_range_any(n.inputs[0])
-                sl, su = self._slope(op, n, fl, fh, cvals)
-                zv_o = zv_ins[0].unary_mvt_value(
-                    c0_o, self.c0[n.inputs[0]].double(), sl, su, fl, fh,
-                    self._zalloc, self.z_promote, self.z_max,
-                )
+                if op == "sqrt" and bool((fl <= 0).any()):
+                    rl, rh = self.rng[o]
+                    zv_o = Zonotope.from_interval(rl, rh)
+                else:
+                    sl, su = self._slope(op, n, fl, fh, cvals)
+                    zv_o = zv_ins[0].unary_mvt_value(
+                        c0_o, self.c0[n.inputs[0]].double(), sl, su, fl, fh,
+                        self._zalloc, self.z_promote, self.z_max,
+                    )
             else:
                 rl, rh = self.rng[o]
                 zv_o = Zonotope.from_interval(rl, rh)
@@ -1506,10 +3941,11 @@ class BacksubAnalyzer:
                             "erf", "sin", "cos", "gelu", "silu", "pow"):
                     inp = n.inputs[0]
                     pl, ph = self._range_any(inp)
-                    sl, su = self._slope(op, n, pl, ph, cvals)
-                    ld_a, ud_a = self._arng_of(inp, kk)
-                    mag_d = torch.minimum(zd_ins[0].max_abs(), torch.maximum(ld_a.abs(), ud_a.abs()))
-                    zd_o = zd_ins[0].unary_mvt_diff(sl, su, mag_d, self._zalloc, self.z_promote, self.z_max)
+                    if not (op == "sqrt" and bool((pl <= 0).any())):
+                        sl, su = self._slope(op, n, pl, ph, cvals)
+                        ld_a, ud_a = self._arng_of(inp, kk)
+                        mag_d = torch.minimum(zd_ins[0].max_abs(), torch.maximum(ld_a.abs(), ud_a.abs()))
+                        zd_o = zd_ins[0].unary_mvt_diff(sl, su, mag_d, self._zalloc, self.z_promote, self.z_max)
             if zd_o is None:
                 bk = fb_o[kk]
                 ar_o = self.arng[kk].get(o)
@@ -1552,6 +3988,13 @@ class BacksubAnalyzer:
                 wn_b = wn.reshape((1,) * (fb_o.dim() - wn.dim()) + tuple(wn.shape))
                 cap = l2_in * wn_b
                 fb_o = torch.minimum(fb_o, cap)
+                if i0 in self.l2_weighted and W.dim() == 2:
+                    d_fc, l2_d = self.l2_weighted[i0]
+                    if d_fc.numel() == int(W.shape[0]):
+                        wn_d = (W / d_fc.unsqueeze(1)).norm(dim=0) * (1.0 + 1e-12)
+                        l2_d_b = l2_d.reshape((5,) + (1,) * (fb_o.dim() - 1))
+                        wn_db = wn_d.reshape((1,) * (fb_o.dim() - 1) + (wn_d.shape[0],))
+                        fb_o = torch.minimum(fb_o, l2_d_b * wn_db)
             elif k.values[i0].kind == "const" and k.values[i1].kind != "const":
                 W = self.c0[i0].double()
                 wn = (W.norm() if W.dim() == 1 else W.norm(dim=-1)) * (1.0 + 1e-12)
@@ -1656,12 +4099,32 @@ class BacksubAnalyzer:
                 l2_v[KD] = torch.minimum(l2_v[KD], l2_v[KE1] + l2_v[KE2])
                 self.l2[v] = l2_v
                 out[v] = self._cap_by_l2(out[v], l2_v)
+            if v in self.l2_weighted:
+                d_fc, l2_d = self.l2_weighted[v]
+                if d_fc.numel() == int(inj[v][0].numel()):
+                    d_b = d_fc.reshape((1,) + tuple(inj[v].shape[1:]))
+                    inj_d = (self.kappa * inj[v] * d_b).reshape(5, -1).norm(dim=1) * (1.0 + 1e-12)
+                    l2_d_new = l2_d + inj_d
+                    l2_d_elem = (out[v] * d_b).reshape(5, -1).norm(dim=1) * (1.0 + 1e-12)
+                    l2_d_new = torch.minimum(l2_d_new, l2_d_elem)
+                    l2_d_new[KD] = torch.minimum(l2_d_new[KD], l2_d_new[KE1] + l2_d_new[KE2])
+                    self.l2_weighted[v] = (d_fc, l2_d_new)
             if v in self._conv_src:
                 c_in, c_w_id, c_a, c_inj_prev = self._conv_src[v]
                 self._conv_src[v] = (c_in, c_w_id, c_a, c_inj_prev + inj_l2)
             if v in self._lin_src:
                 l_in, l_kind, l_W, l_a, l_inj_prev = self._lin_src[v]
                 self._lin_src[v] = (l_in, l_kind, l_W, l_a, l_inj_prev + inj_l2)
+            if v in self._res_block_src:
+                x0, mid_v, rbk, W1, a1, rho1, W2, a2, rho2 = self._res_block_src[v]
+                self._res_block_src[v] = (x0, mid_v, rbk, W1, a1, rho1, W2, a2, rho2 + inj_l2)
+            if v in self._eclipse_blk:
+                (ex0, epre, erbk, eW1, ea1, erho1, eW2, ea2, erho2,
+                 eWs, eas, eskid, erhos, eishp, emshp, eoshp) = self._eclipse_blk[v]
+                self._eclipse_blk[v] = (
+                    ex0, epre, erbk, eW1, ea1, erho1, eW2, ea2, erho2 + inj_l2,
+                    eWs, eas, eskid, erhos, eishp, emshp, eoshp,
+                )
             for kind in (KE1, KE2, KD):
                 if v in self.arng[kind]:
                     lo, hi = self.arng[kind][v]
@@ -1701,17 +4164,24 @@ class BacksubAnalyzer:
 
     # ---- back-substitution ----
 
-    def _tighten(self, vid, B, final):
+    def _tighten(self, vid, B, final, force_window=None):
         """Back-substitute rows of `vid` whose forward bound is loose; keep the min."""
         torch = _torch()
         c = self.c0[vid].double().abs()
         loose = (B[KV] + B[KE1].maximum(B[KE2])) > self.tol * c
-        if final:
+        if final or force_window is not None:
+            if final and B[KD].numel() > 4096:
+                return B
             loose = torch.ones_like(loose)
         rows = loose.reshape(-1).nonzero().reshape(-1)
         if rows.numel() == 0:
             return B
-        win = None if final else (self.window or None)
+        if not final and force_window is None and self._rt_fast_l2 and rows.numel() > 2048:
+            return B
+        if force_window is not None:
+            win = int(force_window)
+        else:
+            win = (self.window or None) if (self.window and B[KD].numel() >= 256) else (None if final else (self.window or None))
         return self._tighten_rows(vid, B, rows, window=win, clear_contrib=True)
 
     def _tighten_rows(self, vid, B, rows, window=None, cur_unit=None, clear_contrib=False):
@@ -1725,18 +4195,20 @@ class BacksubAnalyzer:
         flat = B.reshape(5, -1).clone()
         if bool((flat[KV, rows] > 0).any()):
             cl, cu = self.crown_bounds(vid, rows, window=window, cur_unit=cur_unit)
+            c_ok = torch.isfinite(cl) & torch.isfinite(cu) & (cl <= cu)
             c0_flat = self.c0[vid].double().reshape(-1)[rows]
             rl, rh = self.rng[vid]
             rl_f, rh_f = rl.reshape(-1).clone(), rh.reshape(-1).clone()
-            rl_f[rows] = torch.maximum(rl_f[rows], cl)
-            rh_f[rows] = torch.minimum(rh_f[rows], cu)
+            rl_f[rows] = torch.where(c_ok, torch.maximum(rl_f[rows], cl), rl_f[rows])
+            rh_f[rows] = torch.where(c_ok, torch.minimum(rh_f[rows], cu), rh_f[rows])
             rl_f[rows] = torch.minimum(rl_f[rows], c0_flat)
             rh_f[rows] = torch.maximum(rh_f[rows], c0_flat)
             self.rng[vid] = (rl_f.reshape(rl.shape), rh_f.reshape(rh.shape))
             v_crown = torch.maximum(rh_f[rows] - c0_flat, c0_flat - rl_f[rows])
             flat[KV, rows] = torch.minimum(flat[KV, rows], v_crown)
         bs = self.backsub(vid, rows, window=window, cur_unit=cur_unit)
-        flat[:, rows] = torch.minimum(flat[:, rows], bs)
+        bs_ok = torch.isfinite(bs) & (bs >= 0.0)
+        flat[:, rows] = torch.where(bs_ok, torch.minimum(flat[:, rows], bs), flat[:, rows])
         flat[KD, rows] = torch.minimum(flat[KD, rows], flat[KE1, rows] + flat[KE2, rows])
 
         # Two-sided NeuroDiff/ReluDiff differential back-substitution for KE1, KE2, KD
@@ -1757,7 +4229,7 @@ class BacksubAnalyzer:
             ahi_f = ahi.reshape(-1).clone()
             lo_n = torch.maximum(alo_f[rows], nl)
             hi_n = torch.minimum(ahi_f[rows], nu)
-            ok = lo_n <= hi_n
+            ok = (lo_n <= hi_n) & torch.isfinite(lo_n) & torch.isfinite(hi_n)
             alo_f[rows] = torch.where(ok, lo_n, alo_f[rows])
             ahi_f[rows] = torch.where(ok, hi_n, ahi_f[rows])
             self.arng[kind][vid] = (alo_f.reshape(shp), ahi_f.reshape(shp))
@@ -2465,6 +4937,8 @@ class BacksubAnalyzer:
         if op == "sub":
             return lo[0] - hi[1], hi[0] - lo[1]
         if op == "mul":
+            if len(n.inputs) == 2 and n.inputs[0] == n.inputs[1]:
+                return _min_abs(lo[0], hi[0]) ** 2, _mag(lo[0], hi[0]) ** 2
             L_, H_ = lo[0], hi[0]
             for l2, h2 in zip(lo[1:], hi[1:]):
                 L_, H_ = _iv_mul(L_, H_, l2, h2)
@@ -2535,8 +5009,12 @@ class BacksubAnalyzer:
             rest_h = Sh - torch.exp(eh - m)
             rest_l = Sl - torch.exp(el - m)
             if op == "softmax":
-                yl = torch.exp(el - m) / (torch.exp(el - m) + rest_h.clamp(min=0))
-                yh = torch.exp(eh - m) / (torch.exp(eh - m) + rest_l.clamp(min=0))
+                ee_l = torch.exp(el - m)
+                ee_h = torch.exp(eh - m)
+                den_l = ee_l + rest_h.clamp(min=0)
+                den_h = ee_h + rest_l.clamp(min=0)
+                yl = torch.where(den_l > 0, ee_l / den_l.clamp(min=1e-300), torch.zeros_like(ee_l))
+                yh = torch.where(den_h > 0, ee_h / den_h.clamp(min=1e-300), torch.ones_like(ee_h))
                 return yl.clamp(0, 1), yh.clamp(0, 1)
             yl = (el - m) - torch.log(torch.exp(el - m) + rest_h.clamp(min=0))
             yh = (eh - m) - torch.log(torch.exp(eh - m) + rest_l.clamp(min=0))
@@ -2571,16 +5049,30 @@ class BacksubAnalyzer:
             sq_h = _mag(dl, dh) ** 2
             var_l = sq_l.mean(dim=axes, keepdim=True)
             var_h = sq_h.mean(dim=axes, keepdim=True)
+            # Tighter sound L2 orthogonal-projection variance bounds:
+            # for every x in [x_l, x_h], |x - x_m| <= r => |sigma(x) - sigma(x_m)| <= rms(r).
+            x_m = 0.5 * (x_l + x_h)
+            rad = 0.5 * (x_h - x_l)
+            x_mc = x_m - x_m.mean(dim=axes, keepdim=True)
+            sig_m = torch.sqrt((x_mc * x_mc).mean(dim=axes, keepdim=True).clamp(min=0.0))
+            rho_2 = torch.sqrt((rad * rad).mean(dim=axes, keepdim=True).clamp(min=0.0))
+            var_l = torch.maximum(var_l, (sig_m - rho_2).clamp(min=0.0) ** 2)
+            var_h = torch.minimum(var_h, (sig_m + rho_2) ** 2)
         else:
             dl, dh = x_l, x_h
             var_l = (_min_abs(x_l, x_h) ** 2).mean(dim=axes, keepdim=True)
             var_h = (_mag(x_l, x_h) ** 2).mean(dim=axes, keepdim=True)
+            x_m = 0.5 * (x_l + x_h)
+            rad = 0.5 * (x_h - x_l)
+            sig_m = torch.sqrt((x_m * x_m).mean(dim=axes, keepdim=True).clamp(min=0.0))
+            rho_2 = torch.sqrt((rad * rad).mean(dim=axes, keepdim=True).clamp(min=0.0))
+            var_l = torch.maximum(var_l, (sig_m - rho_2).clamp(min=0.0) ** 2)
+            var_h = torch.minimum(var_h, (sig_m + rho_2) ** 2)
         sl, sh = torch.sqrt(var_l + eps), torch.sqrt(var_h + eps)
         zl, zh = _iv_mul(dl, dh, 1 / sh, 1 / sl)
-        if n.op == "layer_norm":
-            nt = int(np.prod([x_l.shape[d] for d in axes]))
-            cap = math.sqrt(max(nt - 1, 1))
-            zl, zh = zl.clamp(min=-cap), zh.clamp(max=cap)
+        nt = int(np.prod([x_l.shape[d] for d in axes]))
+        cap = math.sqrt(max(nt - 1, 1)) if n.op == "layer_norm" else math.sqrt(max(nt, 1))
+        zl, zh = zl.clamp(min=-cap), zh.clamp(max=cap)
         yl, yh = zl, zh
         w = ins_c[1] if len(ins_c) > 1 else None
         b = ins_c[2] if len(ins_c) > 2 else None
@@ -2740,6 +5232,15 @@ class BacksubAnalyzer:
             if x is None:
                 return zeros()
             lo, hi = R(0)
+            if op == "sqrt" and bool((lo <= 0).any()):
+                if bool((lo < 0).any()):
+                    raise _exceptional("sqrt of a range that reaches <0")
+                pos = lo > 0
+                sh = torch.where(pos, 0.5 / torch.sqrt(lo.clamp(min=1e-300)), torch.zeros_like(lo))
+                sq = torch.sqrt(x.clamp(min=0.0))
+                r = torch.where(pos.unsqueeze(0), torch.minimum(x * sh, sq), sq)
+                r = torch.minimum(r, (torch.sqrt(hi.clamp(min=0.0)) - torch.sqrt(lo.clamp(min=0.0))).unsqueeze(0))
+                return r
             sl, sh = self._slope(op, n, lo, hi, cvals)
             r = x * _mag(sl, sh)
             if op == "relu" and g is self.k:
@@ -2754,7 +5255,8 @@ class BacksubAnalyzer:
                 r[KD] = torch.minimum(r[KD], torch.relu(hi) - torch.relu(lo))
                 r[KD] = torch.minimum(r[KD], r[KE1] + r[KE2])
             if op == "sqrt":
-                r = torch.minimum(r, torch.sqrt(x))
+                r = torch.minimum(r, torch.sqrt(x.clamp(min=0.0)))
+                r = torch.minimum(r, (torch.sqrt(hi.clamp(min=0.0)) - torch.sqrt(lo.clamp(min=0.0))).unsqueeze(0))
             return r
         if op == "matmul":
             r = zeros()
@@ -2793,7 +5295,9 @@ class BacksubAnalyzer:
             if op == "softmax":
                 yh5 = yh.unsqueeze(0)
                 s = (yh5 * x).sum(dim=ax, keepdim=True)
-                return yh5 * (x + s)
+                out_s = yh5 * (x + s)
+                # Global [0, 1] diameter cap (never use out_r width yh - yl, which is 0 when V=0!)
+                return out_s.clamp(max=1.0)
             p = torch.exp(yh).unsqueeze(0)
             return x + (p * x).sum(dim=ax, keepdim=True)
         if op in ("layer_norm", "rms_norm"):
@@ -2801,7 +5305,7 @@ class BacksubAnalyzer:
                 return zeros()
             lo, hi = R(0)
             ins_c = cvals
-            _, _, sl, sh, zl, zh = self._norm_ibp(n, [lo], [hi], [None] + list(ins_c[1:]))
+            yl, yh, sl, sh, zl, zh = self._norm_ibp(n, [lo], [hi], [None] + list(ins_c[1:]))
             axes = tuple(d + 1 for d in a["axes"])
             w = ins_c[1].abs() if len(ins_c) > 1 and ins_c[1] is not None else 1.0
             zm = _mag(zl, zh).unsqueeze(0)
@@ -2810,7 +5314,9 @@ class BacksubAnalyzer:
                     zm * (zm * x).mean(dim=axes, keepdim=True)
             else:
                 core = x + zm * (zm * x).mean(dim=axes, keepdim=True)
-            return w * core / sl.unsqueeze(0)
+            out_b = w * core / sl.unsqueeze(0)
+            width = (yh - yl).clamp(min=0.0).unsqueeze(0)
+            return torch.minimum(out_b, width)
         if op == "batch_norm":
             w, b, mean, var = cvals[1:5]
             shp = (1, 1, -1) + (1,) * (x.dim() - 3)
@@ -2857,8 +5363,17 @@ class BacksubAnalyzer:
         if op in ("relu", "exp", "log", "sqrt", "rsqrt", "reciprocal", "tanh", "sigmoid", "erf",
                   "sin", "cos", "gelu", "silu", "pow"):
             lo, hi = R(0)
-            sl, sh = self._slope(op, n, lo, hi, [self.c0.get(i) for i in n.inputs])
-            J["m"], J["r"] = (sl + sh) / 2, (sh - sl) / 2
+            if op == "sqrt" and bool((lo <= 0).any()):
+                if bool((lo < 0).any()):
+                    raise _exceptional("sqrt of a range that reaches <0")
+                pos = lo > 0
+                sl = torch.where(pos, 0.5 / torch.sqrt(hi.clamp(min=1e-300)), torch.zeros_like(lo))
+                sh = torch.where(pos, 0.5 / torch.sqrt(lo.clamp(min=1e-300)), torch.zeros_like(lo))
+                J["m"], J["r"] = (sl + sh) / 2, (sh - sl) / 2
+                J["sqrt_zero"] = (~pos, (torch.sqrt(hi.clamp(min=0.0)) - torch.sqrt(lo.clamp(min=0.0))).clamp(min=0.0))
+            else:
+                sl, sh = self._slope(op, n, lo, hi, [self.c0.get(i) for i in n.inputs])
+                J["m"], J["r"] = (sl + sh) / 2, (sh - sl) / 2
             if op == "relu" and getattr(self.cfg, "relu_point_slope", True):
                 # For any slope m in [0, 1] and any a, a' in [lo, hi] with |a - a'| <= Delta:
                 #   |relu(a) - relu(a') - m(a - a')| <= min(max(m, 1-m)*Delta, max(m*|lo|, (1-m)*hi))
@@ -2984,6 +5499,10 @@ class BacksubAnalyzer:
                     R[kk] = rk
             else:
                 R = b[0] * J["r"]
+                if "sqrt_zero" in J:
+                    sz_mask, sz_cap = J["sqrt_zero"]
+                    sz_res = torch.minimum(torch.sqrt(b[0].clamp(min=0.0)), sz_cap.unsqueeze(0))
+                    R = torch.where(sz_mask.unsqueeze(0), sz_res, R)
                 if "gap" in J:
                     gp = J["gap"].unsqueeze(0)
                     R = R + torch.where(torch.isfinite(gp), torch.minimum(b[0], gp),
@@ -3423,6 +5942,11 @@ class BacksubAnalyzer:
             I[KE1] = rho[1][v] + g1
             I[KE2] = rho[2][v] + g2
             if zero_D:
+                # Bitwise-identical unit on bitwise-identical inputs: P2 === P1, so local
+                # rounding vs. exact is identical on both sides; min is strictly sound.
+                e_min = torch.minimum(I[KE1], I[KE2])
+                I[KE1] = e_min
+                I[KE2] = e_min
                 I[KD] = 0.0
             elif self.prob:
                 I[KD] = torch.sqrt(I[KE1] ** 2 + I[KE2] ** 2)
@@ -3545,9 +6069,36 @@ class BacksubAnalyzer:
         i2, _ = self._impl(2, a2)
         if i1.get("backend") != "tvm" or i2.get("backend") != "tvm":
             return False
+        if (i1.get("nvcc") != i2.get("nvcc")
+                or i1.get("device") != i2.get("device")
+                or i1.get("tvm_version") != i2.get("tvm_version")):
+            return False
+        # Prefer per-kernel TIR + CUDA C SHA-256 across ALL source origins of a1 and a2
+        # so multi-origin fused nodes never skip a divergent origin (fail-closed).
+        st = self.st
+        o1 = sorted(a1.meta.get("origins", ()))
+        o2 = sorted(a2.meta.get("origins", ()))
+        if o1 and o2:
+            hashes_1, hashes_2 = [], []
+            for side, origins, out in ((1, o1, hashes_1), (2, o2, hashes_2)):
+                for oid in origins:
+                    src = st.src[side].nodes.get(oid)
+                    imp = (src.meta.get("impl") if src is not None else None) or {}
+                    if (imp.get("backend") != "tvm"
+                            or imp.get("nvcc") != i1.get("nvcc")
+                            or imp.get("device") != i1.get("device")
+                            or imp.get("tvm_version") != i1.get("tvm_version")):
+                        out.clear()
+                        break
+                    nh = imp.get("node_cuda_sha256")
+                    if nh is None:
+                        out.clear()
+                        break
+                    out.append(nh)
+            if hashes_1 and hashes_2:
+                return sorted(hashes_1) == sorted(hashes_2)
         h1, h2 = i1.get("cuda_sha256"), i2.get("cuda_sha256")
-        return (h1 is not None and h1 == h2 and i1.get("nvcc") == i2.get("nvcc")
-                and i1.get("device") == i2.get("device"))
+        return h1 is not None and h1 == h2
 
     def _eager_kernel(self, j, node):
         """The source operators behind a raw node when PyTorch's own kernels run all of them
@@ -3573,16 +6124,24 @@ class BacksubAnalyzer:
         for o in node.meta.get("origins", ()):
             src = st.src[j].nodes.get(o)
             impl = src.meta.get("impl", st.src[j].meta.get("impl", {})) if src else {}
-            if impl.get("backend") == "tvm" and impl.get("fuse", False):
-                # In fused TVM CUDA kernels, nvcc only contracts add/sub with a direct mul operand;
-                # div/sqrt/mul and add/sub without a mul operand remain single IEEE operations.
+            if (
+                (impl.get("backend") == "tvm" and impl.get("fuse", False))
+                or impl.get("backend") == "mlir"
+                or (impl.get("backend") == "onnxruntime_gpu"
+                    and impl.get("graph_optimization", "all") != "disable")
+            ):
+                # In fused GPU kernels (TVM / IREE MLIR / ONNX Runtime), FMA contraction may
+                # merge mul+add/sub; when weight/scale folding may occur (e.g. Conv+BN folding
+                # or FusedMatMul scalar reciprocal), add/sub/mul are never assumed bitwise equal.
                 if node.op in ("add", "sub"):
                     has_mul = any(
                         raw_g.producer(inp) is not None and raw_g.producer(inp).op == "mul"
                         for inp in node.inputs if inp is not None
                     )
-                    if has_mul:
+                    if has_mul or impl.get("weight_folding"):
                         return False
+                elif node.op == "mul" and impl.get("weight_folding"):
+                    return False
                 elif node.op not in ("div", "sqrt", "mul", "cast"):
                     return False
                 continue
@@ -3625,6 +6184,17 @@ class BacksubAnalyzer:
         """rho_j at the unit outputs: program j's rounding inside the unit, measured against
         the exact unit function at program j's own unit inputs."""
         torch = _torch()
+        # Fast & exact path for recognized canonical rms_norm units (x * rsqrt(mean(x^2) + eps) * w),
+        # whose _rho_norm bound already covers any decomposed summation order soundly.
+        if len(u.canonical_nodes_1) == 1 and len(u.outputs) == 1:
+            cn = self.k.nodes[u.canonical_nodes_1[0]]
+            if cn.op == "rms_norm" and cn.outputs[0] == u.outputs[0].value_1:
+                o_val = self.k.values[cn.outputs[0]]
+                if np.dtype(o_val.dtype).kind == "f" and o_val.dtype in fpm.FORMATS:
+                    fmt = fpm.FORMATS[o_val.dtype]
+                    ins_r = [self._range_side(cn.inputs[0], j)]
+                    ins_c = [self.c0.get(i) if i is not None else None for i in cn.inputs]
+                    return {cn.outputs[0]: self._rho_norm(cn, ins_r, ins_c, fmt)}
         from .absint import FloatErrorInterpreter
         st = self.st
         helper = FloatErrorInterpreter()
@@ -3636,8 +6206,9 @@ class BacksubAnalyzer:
             cv = canon.values[b.value_1 if j == 1 else b.value_2]
             if cv.origin is not None:
                 by_origin.setdefault(cv.origin, idx)
-        c0, rng, r, x_l2 = {}, {}, {}, {}
+        c0, rng, r, x_l2, x_l2_w = {}, {}, {}, {}, {}
         k_err = KE1 if j == 1 else KE2
+        raw_idx, unbound = {}, []
         for vid in raw_ins:
             v = g.values[vid]
             if v.kind == "const":
@@ -3646,11 +6217,30 @@ class BacksubAnalyzer:
                 continue
             idx = by_origin.get(v.origin)
             if idx is None:
-                free = [i for i in range(len(u.inputs)) if u.inputs[i].kind != "const"]
-                if len(free) == 1:
-                    idx = free[0]
-                else:
-                    raise _unsupported_op(f"unit {u.id}: cannot bind raw input {vid}")
+                unbound.append(vid)
+            else:
+                raw_idx[vid] = idx
+        if unbound:
+            free = [i for i in range(len(u.inputs)) if i not in raw_idx.values()
+                    and u.inputs[i].kind != "const"]
+            if len(unbound) == 1 and len(free) == 1:
+                raw_idx[unbound[0]] = free[0]
+            else:
+                # Match remaining unbound inputs uniquely by shape & dtype if possible
+                rem_free = list(free)
+                for vid in list(unbound):
+                    v = g.values[vid]
+                    cands = [i for i in rem_free
+                             if tuple(canon.values[u.inputs[i].value_1 if j == 1 else u.inputs[i].value_2].shape) == tuple(v.shape)
+                             and str(canon.values[u.inputs[i].value_1 if j == 1 else u.inputs[i].value_2].dtype) == str(v.dtype)]
+                    if len(cands) == 1:
+                        raw_idx[vid] = cands[0]
+                        rem_free.remove(cands[0])
+                        unbound.remove(vid)
+                if unbound:
+                    raise _unsupported_op(f"unit {u.id}: cannot bind raw input {unbound[0]}")
+        for vid, idx in raw_idx.items():
+            v = g.values[vid]
             cv = u.inputs[idx].value_1
             lo, hi = self._range_side(cv, j)
             c0[vid] = self.c0[cv]
@@ -3662,6 +6252,13 @@ class BacksubAnalyzer:
                 l2_tri = (c_norm + float(l2_cv[KV] + l2_cv[K64] + l2_cv[k_err])) * (1.0 + 1e-11)
                 r_norm = float(_mag(lo, hi).norm().item()) * (1.0 + 1e-11)
                 x_l2[vid] = min(l2_tri, r_norm)
+                if cv in self.l2_weighted:
+                    d_fc, l2_d = self.l2_weighted[cv]
+                    if d_fc.numel() == int(self.c0[cv].numel()):
+                        c_dn = float((self.c0[cv].double().reshape(-1) * d_fc).norm().item())
+                        d_tri = (c_dn + float(l2_d[KV] + l2_d[K64] + l2_d[k_err])) * (1.0 + 1e-11)
+                        d_rn = float((_mag(lo, hi).reshape(-1) * d_fc).norm().item()) * (1.0 + 1e-11)
+                        x_l2_w[vid] = (d_fc, min(d_tri, d_rn))
         for nid in nodes:
             n = g.nodes[nid]
             ins_c = [c0.get(i) if i is not None else None for i in n.inputs]
@@ -3676,13 +6273,27 @@ class BacksubAnalyzer:
                 continue
             prop = self._prop_side(g, n, ins_r, r, ins_c, (lo, hi))
             xl2_in = x_l2.get(n.inputs[0]) if n.inputs else None
-            loc = self._rho(g, n, ins_r, (lo, hi), ins_c, side=j, x_l2=xl2_in)
+            xl2w_in = x_l2_w.get(n.inputs[0]) if n.inputs else None
+            loc = self._rho(g, n, ins_r, (lo, hi), ins_c, side=j, x_l2=xl2_in, x_l2_w=xl2w_in)
             tot = prop + loc
-            rng[o] = (lo - tot, hi + tot)
+            lo_o = lo - tot
+            if (n.op == "mul" and len(n.inputs) == 2 and n.inputs[0] == n.inputs[1]) \
+                    or (n.op == "pow" and len(n.inputs) == 2 and ins_c[1] is not None
+                        and float(ins_c[1].reshape(-1)[0]) == 2.0) \
+                    or (n.op in ("reduce_sum", "reduce_mean", "abs", "exp", "relu") and bool((ins_r[0][0] >= 0).all())):
+                lo_o = lo_o.clamp(min=0.0)
+            elif n.op == "add" and ins_r and all(ir is not None and bool((ir[0] >= 0).all()) for ir in ins_r):
+                lb_add = ins_r[0][0]
+                for ir in ins_r[1:]:
+                    lb_add = torch.maximum(lb_add, ir[0])
+                lo_o = torch.maximum(lo_o, lb_add)
+            rng[o] = (lo_o, hi + tot)
             r[o] = tot
             if n.op in ("reshape", "permute", "slice", "pad", "relu", "neg", "abs") \
                     and xl2_in is not None:
                 x_l2[o] = xl2_in
+            if n.op in ("reshape", "cast") and xl2w_in is not None:
+                x_l2_w[o] = xl2w_in
         out = {}
         inside = set(nodes)
         boundary = [o for nid in nodes for o in g.nodes[nid].outputs
@@ -3759,7 +6370,7 @@ class BacksubAnalyzer:
 
     # ---- local rounding of one operation, per element ----
 
-    def _rho(self, g, n, ins_r, out_r, ins_c, side, fmt=None, x_l2=None):
+    def _rho(self, g, n, ins_r, out_r, ins_c, side, fmt=None, x_l2=None, x_l2_w=None):
         torch = _torch()
         op, a = n.op, n.attrs
         out = g.values[n.outputs[0]]
@@ -3787,11 +6398,32 @@ class BacksubAnalyzer:
                 k_ = len(n.inputs)
                 return (k_ - 1) * u * (1 + fmt.gamma(k_)) * \
                     sum(_mag(*r) for r in ins_r)
-            return u * Y
+            res = u * Y
+            al, ah = ins_r[0]
+            bl, bh = ins_r[1]
+            # Exact IEEE-754 addition/subtraction for exact small integers (e.g. 1.0 - mask)
+            max_ex = float(1 << min(fmt.p - 1, 23))
+            exact_ab = (
+                (al == ah) & (bl == bh)
+                & (al == al.trunc()) & (bl == bl.trunc())
+                & (al.abs() <= max_ex) & (bl.abs() <= max_ex)
+            )
+            if bool(exact_ab.any()):
+                res = torch.where(exact_ab, torch.zeros_like(res), res)
+            return res
         if op == "mul":
             if len(n.inputs) != 2:
                 return (len(n.inputs) - 1) * (u * Y * (1 + fmt.gamma(len(n.inputs))) + eta)
-            return u * Y + eta
+            res = u * Y + eta
+            al, ah = ins_r[0]
+            bl, bh = ins_r[1]
+            # Exact IEEE-754 multiplication by exact 0, +1, or -1 (zero rounding error)
+            ex_a = (al == ah) & ((al == 0.0) | (al == 1.0) | (al == -1.0))
+            ex_b = (bl == bh) & ((bl == 0.0) | (bl == 1.0) | (bl == -1.0))
+            exact_m = ex_a | ex_b
+            if bool(exact_m.any()):
+                res = torch.where(exact_m, torch.zeros_like(res), res)
+            return res
         if op == "div":
             return self._ulp("div") * ulp(Y)
         if op == "pow":
@@ -3818,9 +6450,10 @@ class BacksubAnalyzer:
             arg = (1 / SQRT_PI) * INV_SQRT2 * u * (2 / math.e) * 1.01
             return (arg + 0.5 * X * q * (2 * u + 2 * eta) + tail) * fpm.SAFETY
         if op in ("matmul", "conv", "reduce_sum", "reduce_mean", "avg_pool"):
-            return self._rho_accum(g, n, ins_r, out_r, side, fmt, x_l2=x_l2)
+            return self._rho_accum(g, n, ins_r, out_r, side, fmt, x_l2=x_l2, x_l2_w=x_l2_w)
         if op in ("softmax", "log_softmax"):
-            return self._rho_softmax(n, ins_r[0], out_r, fmt)
+            impl = self._impl(side, n)[0] if side in (1, 2) else None
+            return self._rho_softmax(n, ins_r[0], out_r, fmt, impl=impl)
         if op in ("layer_norm", "rms_norm"):
             return self._rho_norm(n, ins_r, ins_c, fmt)
         if op == "batch_norm":
@@ -3833,7 +6466,7 @@ class BacksubAnalyzer:
             return ((2 * q + 6) * u * mag + 4 * eta) * fpm.SAFETY
         raise _unsupported_op(f"no rounding rule for {op}")
 
-    def _rho_softmax(self, n, xr, out_r, fmt):
+    def _rho_softmax(self, n, xr, out_r, fmt, impl=None):
         torch = _torch()
         u, eta = fmt.u, fmt.eta
         ax = n.attrs["axis"]
@@ -3845,21 +6478,39 @@ class BacksubAnalyzer:
         d_lo, d_hi = xl - m_hi, xh - m_lo                        # x_i - max
         under = d_hi < EXP_UNDERFLOW
         dmag = torch.where(under, torch.zeros_like(d_lo), d_lo.abs().maximum(d_hi.abs()))
-        e_i = (1 + 2 * q * u) * torch.exp(u * dmag) - 1           # relative, per term
+        e_i = (1 + 2 * q * u) * torch.exp((u * dmag).clamp(max=50.0)) - 1           # relative, per term
+        online_tiles = int((impl or {}).get("online_softmax_tiles", 1) or 1)
+        if online_tiles > 1:
+            # Each tile rescaling multiplies running exp sum/num by exp(m_prev - m_cur):
+            # at most (online_tiles - 1) rescalings of (exp error + mul error) each.
+            rescale_fac = ((1 + 2 * q * u) * (1 + u)) ** (online_tiles - 1)
+            e_i = (1 + e_i) * rescale_fac - 1
+            self.assumptions.add(
+                f"online softmax tiling ({online_tiles} tiles): bounded with {online_tiles - 1} "
+                "max-shift exp/mul rescaling factors"
+            )
         tiny_abs = torch.where(under, torch.exp(d_hi.clamp(max=0)) + 2 * q * eta,
                                torch.full_like(d_hi, 2 * q * eta))
         e_max = e_i.amax(dim=ax, keepdim=True)
         g_n = fmt.gamma(nt)
         e_S = (1 + e_max) * (1 + (nt - 1) * u * (1 + g_n)) - 1 + \
-            tiny_abs.sum(dim=ax, keepdim=True) / (1 - e_max)
-        if bool((e_S >= 0.5).any()):
-            raise InconclusiveError(Inconclusive.BOUND_ABOVE_EPSILON,
-                                    "softmax rounding bound diverges (input range too wide)")
+            tiny_abs.sum(dim=ax, keepdim=True) / (1 - e_max).clamp(min=1e-12)
         self.assumptions.add("softmax evaluated as exp(x - max) / sum, any summation order")
         yl, yh = out_r
         if n.op == "softmax":
-            e_y = (1 + e_i) * (1 + u) ** 2 / (1 - e_S) - 1
-            return (e_y * yh + tiny_abs + 2 * eta) * fpm.SAFETY
+            # Tight analytical rounding bound when e_S < 0.5; sound simplex fallback otherwise
+            # (every FP softmax term is >= 0, numerator <= 1 + 2qu, sum >= (1 - g_n)(1 - 2qu)).
+            e_S_safe = e_S.clamp(max=0.499999)
+            e_y = (1 + e_i) * (1 + u) ** 2 / (1 - e_S_safe) - 1
+            tight_out = (e_y * yh + tiny_abs + 2 * eta) * fpm.SAFETY
+            rescale_fac = ((1 + 2 * q * u) * (1 + u)) ** max(online_tiles - 1, 0)
+            fp_hi = ((1.0 + 2.0 * q * u) * rescale_fac / max((1.0 - g_n) * (1.0 - 2.0 * q * u), 1e-6)) * (1.0 + u)
+            fb_out = (torch.maximum(yh.clamp(max=1.0), (fp_hi - yl.clamp(min=0.0)).clamp(min=0.0)) + 2 * eta) * fpm.SAFETY
+            ok_s = (u * dmag < 10.0) & (e_S < 0.5) & (e_max < 0.5) & torch.isfinite(tight_out)
+            return torch.where(ok_s, torch.minimum(tight_out, fb_out), fb_out)
+        if bool((e_S >= 0.5).any()) or bool(torch.isnan(e_S).any()):
+            raise InconclusiveError(Inconclusive.BOUND_ABOVE_EPSILON,
+                                    "softmax rounding bound diverges (input range too wide)")
         ln = math.log(nt)
         ql = self._ulp("log")
         return (u * dmag - torch.log1p(-e_S) + ql * (2 * u * (ln + 1) + 2 * eta)
@@ -3875,22 +6526,29 @@ class BacksubAnalyzer:
         eps = float(a["eps"])
         q = self._ulp("rsqrt")
         g_n = fmt.gamma(nt)
-        tree = lambda leaf: u * (1 + g_n) * leaf * (nt * (nt + 1) / 2 - 1)  # noqa: E731
+        g_nm1 = fmt.gamma(max(nt - 1, 1))
         _, _, sl, sh, zl, zh = self._norm_ibp(n, [xl], [xh], [None] + ins_c[1:])
-        X = _mag(xl, xh).amax(dim=axes, keepdim=True)
+        X_el = _mag(xl, xh)
+        X = X_el.amax(dim=axes, keepdim=True)
         z = _mag(zl, zh)
         w = ins_c[1].abs() if len(ins_c) > 1 and ins_c[1] is not None else 1.0
         b = ins_c[2].abs() if len(ins_c) > 2 and ins_c[2] is not None else 0.0
         var_lo = sl ** 2 - eps                                      # lower bound of var / ms
         denom = var_lo.clamp(min=0) + eps
         if n.op == "layer_norm":
-            width = (xh.amax(dim=axes, keepdim=True) - xl.amin(dim=axes, keepdim=True))
-            d_mu = tree(X) / nt + 2 * u * X + eta
-            D = width + d_mu
+            # Sound Higham Thm 4.2 (any summation order):
+            #   |sum_hat(x) - sum(x)| <= gamma(nt - 1) * sum(|x_i|) + (nt - 1) * eta
+            L1 = X_el.sum(dim=axes, keepdim=True)
+            d_mu = (g_nm1 * L1 + max(nt - 1, 0) * eta) / nt + u * ((1.0 + g_nm1) * L1 / nt) + 2.0 * eta
             V = sh ** 2 - eps
-            S_tree = tree(D * D * (1 + 3 * u))
-            e_var = d_mu ** 2 + 3.01 * u * D * D + S_tree / nt
-            e_var = e_var + 2 * u * (V + e_var) + eta
+            # Exact identity at every point x in [xl, xh]:
+            #   (1/nt) * sum (x_i - mu_hat)^2 = var(x) + (mu_hat - mu(x))^2 <= V + d_mu^2
+            # Every summand t_i = fl((x_i - mu_hat)^2) >= 0 is non-negative, so Higham Thm 4.2
+            # bounds any summation tree by gamma(nt - 1) * sum(t_i) + (nt - 1) * eta.
+            V_tot = V + d_mu ** 2
+            e_sq = 3.01 * u * V_tot + 4.0 * eta * (1.0 + X)
+            e_var_pre = d_mu ** 2 + e_sq + g_nm1 * (V_tot + e_sq) + eta
+            e_var = e_var_pre + u * (V + e_var_pre) + eta
             rho_a = (e_var + u * (V + e_var + eps)) / denom
             self.assumptions.add("layer_norm: two-pass or Welford variance (bounded as two-pass)"
                                  ", rsqrt(var + eps), any summation order")
@@ -3899,18 +6557,25 @@ class BacksubAnalyzer:
             rel = (1 + u) * (1 + (nt - 1) * u * (1 + g_n)) * (1 + 2 * u) - 1
             rho_a = torch.full_like(X, rel + u)
             self.assumptions.add("rms_norm: x * rsqrt(mean(x^2) + eps), any summation order")
-        if bool((rho_a >= 0.5).any()):
-            raise InconclusiveError(Inconclusive.BOUND_ABOVE_EPSILON,
-                                    f"{n.op} rounding bound diverges (variance too small "
-                                    "relative to the rounding of its computation)")
+        # Sound per-element fallback when rho_a >= 0.5:
+        # Exact |z_i| <= sqrt(nt - 1) (layer_norm) or sqrt(nt) (rms_norm), and because every
+        # squared term fl(d_j^2) >= 0 is non-negative, the FP denominator satisfies
+        # var_hat >= (1 - g_n) * d_i^2 / nt => |z_hat_i| <= sqrt(nt / (1 - g_n)) * (1 + (2q + 3)u).
+        z_cap = math.sqrt(max(nt - 1, 1)) if n.op == "layer_norm" else math.sqrt(max(nt, 1))
+        z_safe = z.clamp(max=z_cap)
+        z_fp_hi = math.sqrt(nt / max(1.0 - g_n, 1e-6)) * (1.0 + (2.0 * q + 3.0) * u) + 2.0 * eta
+        e_y_fb = z_safe + z_fp_hi
         se = torch.sqrt(denom)
-        e_r = (1 + 2 * q * u) / torch.sqrt(1 - rho_a) - 1
-        e_y = d_mu / se * (1 + e_r) + z * e_r + 2.01 * u * (z + d_mu / se) * (1 + e_r) + 2 * eta
-        return (w * e_y + u * (2 * (z + e_y) * w + b) * 1.01 + 2 * eta) * fpm.SAFETY
+        rho_safe = rho_a.clamp(max=0.499999)
+        e_r = (1 + 2 * q * u) / torch.sqrt(1 - rho_safe) - 1
+        e_y_tight = d_mu / se * (1 + e_r) + z_safe * e_r + 2.01 * u * (z_safe + d_mu / se) * (1 + e_r) + 2 * eta
+        ok_n = (rho_a < 0.5) & torch.isfinite(e_y_tight)
+        e_y = torch.where(ok_n, torch.minimum(e_y_tight, e_y_fb), e_y_fb)
+        return (w * e_y + u * (2 * (z_safe + e_y) * w + b) * 1.01 + 2 * eta) * fpm.SAFETY
 
     # ---- accumulations per element ----
 
-    def _rho_accum(self, g, n, ins_r, out_r, side, fmt, x_l2=None):
+    def _rho_accum(self, g, n, ins_r, out_r, side, fmt, x_l2=None, x_l2_w=None):
         torch = _torch()
         op, a = n.op, n.attrs
         u, eta = fmt.u, fmt.eta
@@ -3918,7 +6583,7 @@ class BacksubAnalyzer:
             # float64 reference: any order; every node weight is at most the total, so
             # sum_k M_k <= (K - 1) W, plus leaf roundings. No sort needed at u = 2^-53.
             if op == "matmul":
-                X = self._matmul_leaf_fn(g, n, ins_r, x_l2=x_l2)
+                X = self._matmul_leaf_fn(g, n, ins_r, x_l2=x_l2, x_l2_w=x_l2_w)
             elif op == "conv":
                 X = self._conv_leaf_fn(g, n, ins_r, x_l2=x_l2)
             else:
@@ -3936,7 +6601,7 @@ class BacksubAnalyzer:
         products = op in ("matmul", "conv")
         bias = self._bias_leaf(g, n) if side != 0 else None
         if op == "matmul":
-            X = self._matmul_leaf_fn(g, n, ins_r, x_l2=x_l2)
+            X = self._matmul_leaf_fn(g, n, ins_r, x_l2=x_l2, x_l2_w=x_l2_w)
         elif op == "conv":
             X = self._conv_leaf_fn(g, n, ins_r, x_l2=x_l2)
         else:
@@ -4028,11 +6693,16 @@ class BacksubAnalyzer:
         _, ex = torch.frexp(M)
         return torch.where(M > 0, torch.ldexp(torch.ones_like(M), ex - 1), torch.zeros_like(M))
 
-    def _signed_core(self, lo, hi, spec, cs_cap=None):
+    def _signed_core(self, lo, hi, spec, cs_cap=None, g_cap=None, cs_pref=None,
+                     g_pref=None, tree_w_info=None):
         """Sums over the tree nodes of pow2floor(node magnitude bound) for leaf intervals
         lo, hi [rows, K, cols] (summed along K). `spec` = (mode, zero_init, gamma, keta,
         ranges). Optional `cs_cap` [rows, cols] is a certified Cauchy-Schwarz upper bound on
-        sum_k |leaf_k|, soundly capping subset/prefix sums and total leaf magnitudes."""
+        sum_k |leaf_k|; optional `g_cap` [rows, cols] caps the max of positive/negative leaf
+        sums (e.g. max(||w^+||_2, ||w^-||_2) * ||x||_2 when x >= 0); optional `cs_pref` /
+        `g_pref` [rows, K, cols] give exact unsigned/signed prefix Cauchy-Schwarz bounds;
+        optional `tree_w_info = (W_signed [K, cols], x_l2, is_nonneg)` applies exact per-node
+        and disjoint-level Cauchy-Schwarz bounds across every height level of a known SumTree."""
         torch = _torch()
         mode, zero, g_, keta, ranges = spec
         K = lo.shape[1]
@@ -4041,6 +6711,7 @@ class BacksubAnalyzer:
         p2 = lambda M: self._pow2floor(M * up)       # noqa: E731
         sq = bool(self.prob)                           # second moments (probabilistic model)
         cs = cs_cap[:, None, :] if cs_cap is not None else None
+        gc = g_cap[:, None, :] if g_cap is not None else None
         la = p2(A)
         leaf_sum = la.sum(1)
         if cs_cap is not None:
@@ -4051,9 +6722,15 @@ class BacksubAnalyzer:
         del la
         if mode == "seq":
             PA = torch.cumsum(A, dim=1)
-            if cs is not None:
+            if cs_pref is not None:
+                PA = torch.minimum(PA, cs_pref)
+            elif cs is not None:
                 PA = torch.minimum(PA, cs)
             M = _mag(torch.cumsum(lo, dim=1), torch.cumsum(hi, dim=1))
+            if g_pref is not None:
+                M = torch.minimum(M, g_pref)
+            elif gc is not None:
+                M = torch.minimum(M, gc)
             M = torch.minimum(M, PA) + keta + g_ * (PA + keta)
             M = p2(M if zero else M[:, 1:])
             out["seq"] = M.sum(1)
@@ -4066,6 +6743,8 @@ class BacksubAnalyzer:
             if cs is not None:
                 G = torch.minimum(G, cs)
                 top = torch.minimum(top, cs)
+            if gc is not None:
+                G = torch.minimum(G, gc)
             M = torch.minimum(top, G * (1 + K * 2.0 ** -50)) + keta + g_ * (top + keta)
             M = p2(M)
             out["any"] = M.sum(1)
@@ -4073,7 +6752,8 @@ class BacksubAnalyzer:
                 out["any2"] = (M * M).sum(1)
         elif isinstance(mode, tuple) and mode[0] == "tree":
             # a known binary tree: the exact sum under a node is the sum of its leaves'
-            # intervals, computed bottom-up level by level
+            # intervals, computed bottom-up level by level. Every height level has pairwise
+            # disjoint leaf subsets, so disjoint-level Cauchy-Schwarz bounds sum_{v in lvl} M_v.
             t = mode[1]
             nt, T = t.n_total, t.n_total + len(t.children)
 
@@ -4082,19 +6762,65 @@ class BacksubAnalyzer:
                 z[:, :K] = v
                 return z
             NL, NH, NA = full(lo), full(hi), full(A)
-            for nodes, left, right in t.levels():
-                nodes, left, right = [torch.as_tensor(i, device=lo.device)
-                                      for i in (nodes, left, right)]
-                NL[:, nodes] = NL[:, left] + NL[:, right]
-                NH[:, nodes] = NH[:, left] + NH[:, right]
-                NA[:, nodes] = NA[:, left] + NA[:, right]
-            NA_int = torch.minimum(NA[:, nt:], cs) if cs is not None else NA[:, nt:]
-            M = torch.minimum(_mag(NL[:, nt:], NH[:, nt:]), NA_int) + keta \
-                + g_ * (NA_int + keta)
-            M = p2(M)
-            out["tree"] = M.sum(1)
-            if sq:
-                out["tree2"] = (M * M).sum(1)
+            if tree_w_info is not None:
+                W_s, x_l2_v, is_nn = tree_w_info
+                x_l2_safe = x_l2_v * (1.0 + 1e-11)
+                W2_tot = torch.zeros((T, W_s.shape[1]), dtype=torch.float64, device=lo.device)
+                W2_pos = torch.zeros_like(W2_tot)
+                W2_neg = torch.zeros_like(W2_tot)
+                W2_tot[:K] = W_s * W_s
+                if is_nn:
+                    wp = W_s.clamp(min=0.0)
+                    wn = (-W_s).clamp(min=0.0)
+                    W2_pos[:K] = wp * wp
+                    W2_neg[:K] = wn * wn
+                tree_acc = torch.zeros((lo.shape[0], lo.shape[2]), dtype=torch.float64, device=lo.device)
+                tree2_acc = torch.zeros_like(tree_acc) if sq else None
+                for nodes, left, right in t.levels():
+                    nodes_t, left_t, right_t = [torch.as_tensor(i, device=lo.device)
+                                                for i in (nodes, left, right)]
+                    NL[:, nodes_t] = NL[:, left_t] + NL[:, right_t]
+                    NH[:, nodes_t] = NH[:, left_t] + NH[:, right_t]
+                    NA[:, nodes_t] = NA[:, left_t] + NA[:, right_t]
+                    W2_tot[nodes_t] = W2_tot[left_t] + W2_tot[right_t]
+                    if is_nn:
+                        W2_pos[nodes_t] = W2_pos[left_t] + W2_pos[right_t]
+                        W2_neg[nodes_t] = W2_neg[left_t] + W2_neg[right_t]
+                        al_sq = torch.maximum(W2_pos[nodes_t], W2_neg[nodes_t])
+                    else:
+                        al_sq = W2_tot[nodes_t]
+                    w_tot_n = torch.sqrt(W2_tot[nodes_t])
+                    w_al_n = torch.sqrt(al_sq)
+                    na_lvl = torch.minimum(NA[:, nodes_t], (w_tot_n * x_l2_safe).unsqueeze(0))
+                    m_lvl = torch.minimum(_mag(NL[:, nodes_t], NH[:, nodes_t]),
+                                          (w_al_n * x_l2_safe).unsqueeze(0))
+                    M_lvl = torch.minimum(m_lvl, na_lvl) + keta + g_ * (na_lvl + keta)
+                    P_lvl = p2(M_lvl)
+                    # Disjoint-level Cauchy-Schwarz cap: sum_{v in lvl} ||x_{S(v)}||_2^2 <= ||x||_2^2
+                    lvl_coeff = torch.sqrt(((w_al_n + g_ * w_tot_n) ** 2).sum(dim=0))
+                    lvl_cs = (lvl_coeff * x_l2_safe + len(nodes) * (1.0 + g_) * keta) * up
+                    tree_acc = tree_acc + torch.minimum(P_lvl.sum(1), lvl_cs.unsqueeze(0))
+                    if sq:
+                        tree2_acc = tree2_acc + (P_lvl * P_lvl).sum(1)
+                out["tree"] = tree_acc
+                if sq:
+                    out["tree2"] = tree2_acc
+            else:
+                for nodes, left, right in t.levels():
+                    nodes, left, right = [torch.as_tensor(i, device=lo.device)
+                                          for i in (nodes, left, right)]
+                    NL[:, nodes] = NL[:, left] + NL[:, right]
+                    NH[:, nodes] = NH[:, left] + NH[:, right]
+                    NA[:, nodes] = NA[:, left] + NA[:, right]
+                NA_int = torch.minimum(NA[:, nt:], cs) if cs is not None else NA[:, nt:]
+                M_int = _mag(NL[:, nt:], NH[:, nt:])
+                if gc is not None:
+                    M_int = torch.minimum(M_int, gc)
+                M = torch.minimum(M_int, NA_int) + keta + g_ * (NA_int + keta)
+                M = p2(M)
+                out["tree"] = M.sum(1)
+                if sq:
+                    out["tree2"] = (M * M).sum(1)
             del NL, NH, NA
         for (a, b) in ranges:
             if b <= a:
@@ -4103,7 +6829,10 @@ class BacksubAnalyzer:
             if cs is not None:
                 PA = torch.minimum(PA, cs)
             PL, PH = torch.cumsum(lo[:, a:b], dim=1), torch.cumsum(hi[:, a:b], dim=1)
-            M = torch.minimum(_mag(PL, PH), PA) + keta + g_ * (PA + keta)
+            M_r = _mag(PL, PH)
+            if gc is not None:
+                M_r = torch.minimum(M_r, gc)
+            M = torch.minimum(M_r, PA) + keta + g_ * (PA + keta)
             M = p2(M)
             out[("seq", a, b)] = M.sum(1)
             la = p2(A[:, a:b])
@@ -4118,7 +6847,8 @@ class BacksubAnalyzer:
                 PL[:, -1], PH[:, -1], PA[:, -1]
         return out
 
-    def _mm_signed(self, al, ah, bl, bh, spec, cs_cap=None):
+    def _mm_signed(self, al, ah, bl, bh, spec, cs_cap=None, g_cap=None, cs_pref_w=None,
+                   g_pref_w=None, tree_x_l2=None, is_nonneg=False):
         """_signed_core over the leaves A[..., m, k] * B[..., k, n] of a matmul."""
         torch = _torch()
         K = al.shape[-1]
@@ -4127,10 +6857,14 @@ class BacksubAnalyzer:
         al, ah = [t.expand(lead + (M, K)).reshape(-1, M, K) for t in (al, ah)]
         bl, bh = [t.expand(lead + (K, N)).reshape(-1, K, N) for t in (bl, bh)]
         cs_f = cs_cap.expand(lead + (M, N)).reshape(-1, M, N) if cs_cap is not None else None
+        gc_f = g_cap.expand(lead + (M, N)).reshape(-1, M, N) if g_cap is not None else None
+        cp_f = cs_pref_w.expand(lead + (K, N)).reshape(-1, K, N) if cs_pref_w is not None else None
+        gp_f = g_pref_w.expand(lead + (K, N)).reshape(-1, K, N) if g_pref_w is not None else None
         a_point, b_point = torch.equal(al, ah), torch.equal(bl, bh)
         res = {}
         chunk = max(1, int(2e7 // max(1, K * N)))
         for bi in range(al.shape[0]):
+            t_info = (bl[bi], float(tree_x_l2), bool(is_nonneg)) if (tree_x_l2 is not None and b_point) else None
             for m0 in range(0, M, chunk):
                 xl, xh = al[bi, m0:m0 + chunk, :, None], ah[bi, m0:m0 + chunk, :, None]
                 yl, yh = bl[bi, None, :, :], bh[bi, None, :, :]
@@ -4144,7 +6878,12 @@ class BacksubAnalyzer:
                     del p3, p4
                 del p1, p2
                 cs_c = cs_f[bi, m0:m0 + chunk, :] if cs_f is not None else None
-                for k_, v in self._signed_core(lo, hi, spec, cs_cap=cs_c).items():
+                gc_c = gc_f[bi, m0:m0 + chunk, :] if gc_f is not None else None
+                cp_c = cp_f[bi, None, :, :].expand(xl.shape[0], K, N) if cp_f is not None else None
+                gp_c = gp_f[bi, None, :, :].expand(xl.shape[0], K, N) if gp_f is not None else None
+                for k_, v in self._signed_core(lo, hi, spec, cs_cap=cs_c, g_cap=gc_c,
+                                               cs_pref=cp_c, g_pref=gp_c,
+                                               tree_w_info=t_info).items():
                     if k_ not in res:
                         res[k_] = torch.empty((al.shape[0], M, N), dtype=torch.float64,
                                               device=self.dev)
@@ -4159,7 +6898,7 @@ class BacksubAnalyzer:
     #   "sorted_weighted" -> sum_i s_(i) min(i, K-1) over ascending sorted leaves (1-based)
     #   "max2" -> max(X_0, X_1) (for an FMA over two products)
 
-    def _matmul_leaf_fn(self, g, n, ins_r, x_l2=None):
+    def _matmul_leaf_fn(self, g, n, ins_r, x_l2=None, x_l2_w=None):
         torch = _torch()
         (al, ah), (bl, bh) = ins_r
         A, B = _mag(al, ah), _mag(bl, bh)
@@ -4171,10 +6910,51 @@ class BacksubAnalyzer:
         out_shape = tuple(g.values[n.outputs[0]].shape)
         ramp = torch.arange(K, 0, -1, dtype=torch.float64, device=self.dev)
         cs_mm = None
+        g_mm = None
+        cs_pref_w = None
+        g_pref_w = None
+        is_nn_mm = False
+        tree_xl2 = None
         if x_l2 is not None and math.isfinite(x_l2) and torch.equal(bl, bh):
+            tree_xl2 = float(x_l2)
             wn = Bm.norm(dim=-2, keepdim=True) * (1.0 + 1e-11)
-            cs_mm = (x_l2 * wn).expand(torch.broadcast_shapes(Am.shape[:-2], Bm.shape[:-2])
-                                       + (Am.shape[-2], Bm.shape[-1]))
+            shp_mm = torch.broadcast_shapes(Am.shape[:-2], Bm.shape[:-2]) + (Am.shape[-2], Bm.shape[-1])
+            cs_mm = (x_l2 * wn).expand(shp_mm)
+            B_signed = bl.unsqueeze(-1) if B1 else bl
+            cs_pref_w = torch.sqrt(torch.cumsum(B_signed * B_signed, dim=-2)) * (x_l2 * (1.0 + 1e-11))
+            if bool((al >= 0.0).all()):
+                is_nn_mm = True
+                Bp = B_signed.clamp(min=0.0)
+                Bn_ = (-B_signed).clamp(min=0.0)
+                wp = Bp.norm(dim=-2, keepdim=True)
+                wn_neg = Bn_.norm(dim=-2, keepdim=True)
+                g_mm = (x_l2 * torch.maximum(wp, wn_neg) * (1.0 + 1e-11)).expand(shp_mm)
+                gp_pos = torch.sqrt(torch.cumsum(Bp * Bp, dim=-2))
+                gp_neg = torch.sqrt(torch.cumsum(Bn_ * Bn_, dim=-2))
+                g_pref_w = torch.maximum(gp_pos, gp_neg) * (x_l2 * (1.0 + 1e-11))
+            # Tighter anisotropic D-weighted Cauchy-Schwarz caps when available from ECLIPSE
+            if x_l2_w is not None and torch.equal(bl, bh):
+                d_fc, x_l2_d = x_l2_w
+                if math.isfinite(x_l2_d) and d_fc.numel() == K:
+                    inv_d = (1.0 / d_fc).reshape((1,) * (B_signed.dim() - 2) + (K, 1))
+                    B_sc = B_signed * inv_d
+                    wn_d = B_sc.norm(dim=-2, keepdim=True) * (1.0 + 1e-11)
+                    cs_mm = torch.minimum(cs_mm, (x_l2_d * wn_d).expand(shp_mm))
+                    cs_pref_d = torch.sqrt(torch.cumsum(B_sc * B_sc, dim=-2)) * (x_l2_d * (1.0 + 1e-11))
+                    cs_pref_w = torch.minimum(cs_pref_w, cs_pref_d)
+                    if is_nn_mm:
+                        Bp_d = B_sc.clamp(min=0.0)
+                        Bn_d = (-B_sc).clamp(min=0.0)
+                        g_mm = torch.minimum(
+                            g_mm,
+                            (x_l2_d * torch.maximum(Bp_d.norm(dim=-2, keepdim=True),
+                                                    Bn_d.norm(dim=-2, keepdim=True)) * (1.0 + 1e-11)).expand(shp_mm),
+                        )
+                        g_pref_d = torch.maximum(
+                            torch.sqrt(torch.cumsum(Bp_d * Bp_d, dim=-2)),
+                            torch.sqrt(torch.cumsum(Bn_d * Bn_d, dim=-2)),
+                        ) * (x_l2_d * (1.0 + 1e-11))
+                        g_pref_w = torch.minimum(g_pref_w, g_pref_d)
 
         def fix(t):
             return t.reshape(out_shape)
@@ -4205,7 +6985,8 @@ class BacksubAnalyzer:
                 lead1 = lambda t: t.unsqueeze(0) if A1 else t        # noqa: E731
                 last1 = lambda t: t.unsqueeze(-1) if B1 else t       # noqa: E731
                 st = self._mm_signed(lead1(al), lead1(ah), last1(bl), last1(bh), kind[1],
-                                     cs_cap=cs_mm)
+                                     cs_cap=cs_mm, g_cap=g_mm, cs_pref_w=cs_pref_w,
+                                     g_pref_w=g_pref_w, tree_x_l2=tree_xl2, is_nonneg=is_nn_mm)
                 return {k_: fix(v) for k_, v in st.items()}
             raise ValueError(kind)
         return f

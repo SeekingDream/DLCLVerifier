@@ -184,22 +184,48 @@ def check_fidelity(g: TensorGraph, reference: Sequence, actual: Sequence, what: 
 
 class _TraceableHFMasks:
     """transformers builds attention masks with vmap on torch >= 2.6, which export cannot trace.
-    Its pre-2.6 builder makes the same mask with plain tensor ops. The fidelity check then
-    compares the exported graph with the unpatched program. Causal masks (GPT-2) use vmap in
-    both builders and still fail to export."""
+    Replacing `_vmap_for_bhqkv` with pure 4D tensor broadcasting produces the exact same mask
+    for both bidirectional (BERT/MiniLM) and causal (GPT-2/Llama/SmolLM2) models with plain
+    traceable tensor ops. The fidelity check then compares the exported graph bitwise against
+    the unpatched program."""
 
     def __enter__(self):
         try:
             import transformers.masking_utils as mu
-            self.mu, self.saved = mu, mu.sdpa_mask
-            mu.sdpa_mask = mu.sdpa_mask_older_torch
+            self.mu = mu
+            self.saved_sdpa = getattr(mu, "sdpa_mask", None)
+            self.saved_vmap = getattr(mu, "_vmap_for_bhqkv", None)
+            if hasattr(mu, "sdpa_mask_older_torch"):
+                mu.sdpa_mask = mu.sdpa_mask_older_torch
+            if self.saved_vmap is not None:
+                def _broadcast_for_bhqkv(mask_function, bh_indices: bool = True):
+                    def _fn(batch_idx, head_idx, q_idx, kv_idx):
+                        if bh_indices:
+                            b = batch_idx[:, None, None, None]
+                            h = head_idx[None, :, None, None]
+                            q = q_idx[None, None, :, None]
+                            k = kv_idx[None, None, None, :]
+                            out = mask_function(b, h, q, k)
+                            return out.expand(
+                                batch_idx.shape[0], head_idx.shape[0],
+                                q_idx.shape[0], kv_idx.shape[0],
+                            )
+                        q = q_idx[:, None]
+                        k = kv_idx[None, :]
+                        out = mask_function(batch_idx, head_idx, q, k)
+                        return out.expand(q_idx.shape[0], kv_idx.shape[0])
+                    return _fn
+                mu._vmap_for_bhqkv = _broadcast_for_bhqkv
         except (ImportError, AttributeError):
             self.mu = None
         return self
 
     def __exit__(self, *exc):
         if self.mu is not None:
-            self.mu.sdpa_mask = self.saved
+            if self.saved_sdpa is not None:
+                self.mu.sdpa_mask = self.saved_sdpa
+            if self.saved_vmap is not None:
+                self.mu._vmap_for_bhqkv = self.saved_vmap
 
 
 def _np(t):
@@ -528,7 +554,10 @@ class TorchExportFrontend(Frontend):
                     f"the program mutates state ({spec.kind.name} of {spec.target}); a model in "
                     "training mode (batch norm statistics) is not a function of its inputs")
             keep.append(i)
-        state, consts = ep.state_dict, ep.constants
+            state = ep.state_dict
+        consts = getattr(ep, "constants", None)
+        if consts is None:
+            consts = getattr(ep, "tensor_constants", {})
         bindings, user_i = [], 0
         for spec in sig.input_specs:
             kind = spec.kind.name
@@ -679,9 +708,13 @@ class OnnxFrontend(Frontend):
                               name=vi.name))
         import onnxruntime as ort
         avail = ort.get_available_providers()
-        providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in avail]
+        providers = []
+        if "CUDAExecutionProvider" in avail:
+            providers.append(("CUDAExecutionProvider", {"use_tf32": 0}))
+        if "CPUExecutionProvider" in avail:
+            providers.append("CPUExecutionProvider")
         observed = _onnx_probe(model, feeds, providers)
-        g.meta["probe_providers"] = providers
+        g.meta["probe_providers"] = [p[0] if isinstance(p, tuple) else p for p in providers]
         static = set()
         for t in inits.values():
             g.add_const(numpy_helper.to_array(t), name=t.name, vid=t.name)
@@ -864,6 +897,443 @@ def extract_graph(program, example_inputs: Sequence, name: str = "",
     raise TypeError(f"cannot extract a graph from {type(program).__name__}")
 
 
+def _analyze_tvm_kernel_reduction(prim_fn, fn_script: str, bodies: List[str]) -> Tuple[bool, Optional[dict]]:
+    """Statically verify per-kernel TVM reduction structure (fail-closed).
+
+    Returns `(is_serial, red_tree_spec)`:
+      - `(True, None)` when every reduction in this `PrimFunc` is strictly serial on one
+        thread (no `SBlock.init`, no non-serial/non-thread-binding loops, no warp/shared
+        cross-thread reduction).
+      - `(False, {"T": T, "L": L, "stride_mode": "strided"|"contiguous"})` when the single
+        CUDA kernel executes `T` (power of 2) threads each doing `L` serial accumulations
+        from `0.0f` followed by the exact descending power-of-2 binary reduction tree
+        `offset = T//2, T//4, ..., 1` (either shared-memory halving or `__shfl_down_sync`).
+      - `(False, None)` otherwise (fail-closed fallback to `AnyTree`).
+    """
+    import re
+
+    # 1. Per-PrimFunc serial reduction AST check (matches compilers.py module check)
+    has_init = False
+    has_non_serial_loop = False
+    stack = [getattr(prim_fn, "body", None)]
+    while stack:
+        n = stack.pop()
+        if n is None:
+            continue
+        nm = type(n).__name__
+        if nm == "SBlock" and getattr(n, "init", None) is not None:
+            has_init = True
+        if nm == "For":
+            kind = getattr(n, "kind", None)
+            # ForKind: 0 = SERIAL, 4 = THREAD_BINDING (also compare by name when enum)
+            kname = getattr(kind, "name", None)
+            if kname is not None:
+                if kname not in ("SERIAL", "THREAD_BINDING"):
+                    has_non_serial_loop = True
+            elif kind not in (0, 4):
+                has_non_serial_loop = True
+        for attr in ("a", "b", "value", "condition", "true_value", "false_value", "body",
+                     "block", "predicate", "then_case", "else_case", "min", "extent"):
+            v = getattr(n, attr, None)
+            if v is not None and not isinstance(v, (int, float, str, bool)):
+                stack.append(v)
+        for attr in ("args", "indices", "seq", "iter_values"):
+            v = getattr(n, attr, None)
+            if v is not None:
+                stack.extend(list(v))
+
+    all_cuda = "\n".join(bodies)
+    if (not has_init) and (not has_non_serial_loop) and ("__shfl" not in all_cuda) and ("red_buf" not in all_cuda):
+        return True, None
+
+    if len(bodies) != 1 or "atomic" in all_cuda:
+        return False, None
+    body = bodies[0]
+
+    # 2. Check exact power-of-2 binary cross-thread reduction tree in CUDA C
+    T: Optional[int] = None
+    th_axis: Optional[str] = None
+
+    # Pattern A: shared-memory halving `if (((int)threadIdx.<ax>) < <off>) { ... + <off> ... }`
+    smem_steps = re.findall(
+        r'if\s*\(\s*\(\s*\(int\)\s*threadIdx\.([xyz])\s*\)\s*<\s*(\d+)\s*\)\s*\{([^}]*)\}',
+        body,
+    )
+    if smem_steps:
+        axes_seen = {ax for ax, _, _ in smem_steps}
+        offs = [int(off) for _, off, _ in smem_steps]
+        if len(axes_seen) == 1 and offs and offs[-1] == 1:
+            t_cand = offs[0] * 2
+            expected = []
+            cur = t_cand // 2
+            while cur >= 1:
+                expected.append(cur)
+                cur //= 2
+            if (t_cand >= 2 and (t_cand & (t_cand - 1)) == 0 and offs == expected
+                    and all(f"+ {off}" in blk and "red_buf" in blk for _, off, blk in smem_steps)):
+                T = t_cand
+                th_axis = next(iter(axes_seen))
+
+    # Pattern B: warp shuffle `__shfl_down_sync(..., <off>, 32)`
+    if T is None and "__shfl_down_sync" in body:
+        shfl_offs = [int(x) for x in re.findall(r'__shfl_down_sync\s*\([^,]+,[^,]+,\s*(\d+)\s*,\s*32\s*\)', body)]
+        if shfl_offs and shfl_offs[-1] == 1:
+            t_cand = shfl_offs[0] * 2
+            expected = []
+            cur = t_cand // 2
+            while cur >= 1:
+                expected.append(cur)
+                cur //= 2
+            if t_cand >= 2 and t_cand <= 32 and (t_cand & (t_cand - 1)) == 0 and shfl_offs == expected:
+                T = t_cand
+                m_ax = re.search(r'threadIdx\.([xyz])', body)
+                th_axis = m_ax.group(1) if m_ax else "x"
+
+    if T is None or th_axis is None:
+        return False, None
+
+    # Confirm the TIR PrimFunc binds `thread="threadIdx.<th_axis>"` to extent `T`
+    m_tb = re.search(
+        r'T\.thread_binding\s*\(\s*(?:T\.int(?:32|64)\()?\s*(\d+)\s*\)?\s*,\s*thread\s*=\s*"threadIdx\.'
+        + re.escape(th_axis) + r'"',
+        fn_script,
+    )
+    if not m_tb or int(m_tb.group(1)) != T:
+        return False, None
+
+    # Determine per-thread serial loop length L and leaf indexing mode from CUDA C
+    for_loops = re.findall(
+        r'for\s*\(\s*int\s+([A-Za-z0-9_]+)\s*=\s*0\s*;\s*\1\s*<\s*(\d+)\s*;\s*\+\+\1\s*\)\s*\{([^}]*)\}',
+        body,
+    )
+    rf_loops = [(v, int(lim), blk) for v, lim, blk in for_loops if "rf_local" in blk]
+    if len(rf_loops) == 1:
+        lvar, L, lblk = rf_loops[0]
+        if L < 1:
+            return False, None
+        # Check whether the leaf index is strided (`lvar * T + threadIdx.<ax>`) or contiguous
+        if re.search(rf'\b{re.escape(lvar)}\s*\*\s*{T}\b', lblk):
+            stride_mode = "strided"
+        elif re.search(rf'threadIdx\.{re.escape(th_axis)}\s*\)\s*\*\s*{L}\b', lblk):
+            stride_mode = "contiguous"
+        else:
+            return False, None
+    elif len(rf_loops) == 0:
+        # Pure single-element-per-thread cross-thread reduction (e.g. mean_kernel with L=1)
+        if not re.search(r'rf_local\[0\]\s*=\s*0x0p\+0f', body):
+            return False, None
+        L = 1
+        stride_mode = "contiguous"
+    else:
+        return False, None
+
+    return False, {"T": int(T), "L": int(L), "stride_mode": stride_mode}
+
+
+def _attach_tvm_per_kernel_hashes(g: TensorGraph, lowered, csrc: str, base_impl: dict) -> None:
+    """Attach a fail-closed per-node `node_cuda_sha256` combining the scheduled TIR `PrimFunc`
+    and emitted CUDA C kernel body of the exact TVM `call_tir` kernel(s) executing each node.
+
+    Alignment is anchored by exact constant-tensor SHA-1 digests (conv/fc weights, BN params,
+    normalization constants) plus Relax DAG dataflow intervals for parameterless ops. Any node
+    that cannot be mapped unambiguously, or whose CUDA body contains atomics, leaves
+    `node_cuda_sha256 = None` (falling back to whole-module `cuda_sha256` / conservative bounds).
+    """
+    if lowered is None or not csrc:
+        return
+    import hashlib
+    import re
+
+    # 1. Split emitted CUDA source into per-kernel bodies keyed by PrimFunc base name
+    cuda_by_base: Dict[str, List[str]] = {}
+    atomic_bases: set = set()
+    chunks = re.split(r'(?=extern "C" __global__)', csrc)
+    # Fail closed on custom __device__ helpers in the preamble: include them in every kernel hash
+    preamble = chunks[0] if chunks and not chunks[0].strip().startswith('extern "C" __global__') else ""
+    device_preamble = preamble.strip() if "__device__" in preamble else ""
+    fn_re = re.compile(
+        r'__global__\s+void\s+(?:__launch_bounds__\([^)]*\)\s+)?([A-Za-z0-9_]+)\s*\('
+    )
+    for chunk in chunks:
+        chunk = chunk.strip()
+        if not chunk.startswith('extern "C" __global__'):
+            continue
+        m_fn = fn_re.search(chunk)
+        if not m_fn:
+            continue
+        fn_name = m_fn.group(1)
+        base_name = re.sub(r'_kernel\d*$', '', fn_name)
+        if "atomic" in chunk:
+            atomic_bases.add(base_name)
+            continue
+        norm_body = chunk.replace(fn_name, "__TVM_KERNEL__")
+        cuda_by_base.setdefault(base_name, []).append(norm_body)
+
+    # 2. Walk Relax `main` call_tir bindings and compute per-call TIR+CUDA hashes & constant anchors
+    main = lowered["main"]
+    var_to_call: Dict[object, int] = {}
+    var_const_hashes: Dict[object, set] = {}
+    var_const_shas: Dict[object, Optional[Tuple[str, ...]]] = {}
+    calls: List[dict] = []
+
+    def _const_digest(arr: np.ndarray) -> tuple:
+        a = np.ascontiguousarray(arr)
+        return (str(a.dtype), tuple(a.shape), hashlib.sha1(a.tobytes()).hexdigest())
+
+    def _sinfo_shape(sinfo) -> Optional[tuple]:
+        if hasattr(sinfo, "shape") and not hasattr(sinfo, "fields"):
+            try:
+                return tuple(int(d) for d in sinfo.shape)
+            except Exception:
+                return None
+        return None
+
+    for blk in main.body.blocks:
+        for b in blk.bindings:
+            val = b.value
+            if getattr(getattr(val, "op", None), "name", None) != "relax.call_tir":
+                continue
+            gv = val.args[0]
+            kname = str(gv.name_hint)
+            idx = len(calls)
+
+            c_hashes = set()
+            prod_calls = set()
+            const_dep_shas: List[str] = []
+            const_dep_missing = False
+            all_const_args = True
+            for a in val.args[1]:
+                if type(a).__name__ == "Constant":
+                    arr = a.data.numpy()
+                    if arr.size >= 2:
+                        c_hashes.add(_const_digest(arr))
+                elif a in var_const_hashes and a not in var_to_call:
+                    c_hashes.update(var_const_hashes[a])
+                    dep = var_const_shas.get(a)
+                    if dep is None:
+                        const_dep_missing = True
+                    else:
+                        const_dep_shas.extend(dep)
+                else:
+                    all_const_args = False
+                    if a in var_to_call:
+                        prod_calls.add(var_to_call[a])
+                        if a in var_const_hashes:
+                            c_hashes.update(var_const_hashes[a])
+
+            k_sha: Optional[str] = None
+            k_serial: Optional[bool] = None
+            k_red_tree: Optional[dict] = None
+            bodies = cuda_by_base.get(kname)
+            if bodies and kname not in atomic_bases and not const_dep_missing:
+                try:
+                    prim_fn = lowered[gv]
+                    fn_script = prim_fn.script()
+                    fn_norm = re.sub(
+                        r'\bdef\s+' + re.escape(kname) + r'\s*\(',
+                        'def __TVM_FN__(',
+                        fn_script,
+                        count=1,
+                    )
+                    payload = repr((
+                        "tvm_kernel_v2",
+                        device_preamble,
+                        fn_norm,
+                        tuple(sorted(bodies)),
+                        tuple(sorted(const_dep_shas)),
+                    )).encode()
+                    k_sha = hashlib.sha256(payload).hexdigest()
+                    k_serial, k_red_tree = _analyze_tvm_kernel_reduction(
+                        prim_fn, fn_script, bodies
+                    )
+                except Exception:
+                    k_sha = None
+                    k_serial = None
+                    k_red_tree = None
+
+            calls.append({
+                "idx": idx,
+                "kname": kname,
+                "sha": k_sha,
+                "serial": k_serial,
+                "red_tree": k_red_tree,
+                "const_hashes": c_hashes,
+                "prods": prod_calls,
+                "out_shape": _sinfo_shape(val.sinfo_args[0]),
+                "pure_const": all_const_args,
+            })
+            if all_const_args:
+                var_const_hashes[b.var] = set(c_hashes)
+                var_const_shas[b.var] = (
+                    None if k_sha is None else tuple(sorted(set(const_dep_shas) | {k_sha}))
+                )
+            else:
+                var_to_call[b.var] = idx
+
+    if not calls:
+        return
+
+    succs: Dict[int, set] = {c["idx"]: set() for c in calls}
+    for c in calls:
+        for p in c["prods"]:
+            succs[p].add(c["idx"])
+
+    def _reach_fwd(starts: set) -> set:
+        vis, st = set(starts), list(starts)
+        while st:
+            u = st.pop()
+            for w in succs.get(u, ()):
+                if w not in vis:
+                    vis.add(w)
+                    st.append(w)
+        return vis
+
+    def _reach_bwd(starts: set) -> set:
+        vis, st = set(starts), list(starts)
+        while st:
+            u = st.pop()
+            for p in calls[u]["prods"]:
+                if p not in vis:
+                    vis.add(p)
+                    st.append(p)
+        return vis
+
+    # 3. Anchor nodes in TensorGraph `g` to Relax `call_tir` indices
+    prod_node: Dict[str, str] = {}
+    cons_nodes: Dict[str, List[str]] = {}
+    for nid, n in g.nodes.items():
+        for ov in n.outputs:
+            prod_node[ov] = nid
+        for iv in n.inputs:
+            if iv is not None:
+                cons_nodes.setdefault(iv, []).append(nid)
+
+    node_anchor: Dict[str, int] = {}
+    # Rule 1: Exact constant-tensor SHA-1 anchoring (conv/fc weights, BN params, norm constants)
+    for nid, n in g.nodes.items():
+        n_ch = set()
+        for iv in n.inputs:
+            if iv is None:
+                continue
+            v = g.values[iv]
+            if v.kind == "const" and v.data is not None:
+                arr = np.asarray(v.data)
+                if arr.size >= 2:
+                    n_ch.add(_const_digest(arr))
+        if not n_ch:
+            continue
+        matches = [
+            c["idx"] for c in calls
+            if not c["pure_const"] and n_ch.issubset(c["const_hashes"])
+        ]
+        if len(matches) == 1:
+            node_anchor[nid] = matches[0]
+
+    # Rule 2: Fused multi-input joins (e.g. residual `add` inside `fused_bn_add_relu`)
+    for n in g.topo_order():
+        if n.id in node_anchor:
+            continue
+        in_anchors = []
+        for iv in n.inputs:
+            if iv is None or g.values[iv].kind == "const":
+                continue
+            pn = prod_node.get(iv)
+            if pn in node_anchor:
+                in_anchors.append(node_anchor[pn])
+        if len(in_anchors) >= 2:
+            uniq = set(in_anchors)
+            if len(uniq) == 1:
+                node_anchor[n.id] = next(iter(uniq))
+            else:
+                for cand in uniq:
+                    others = uniq - {cand}
+                    if others.issubset(calls[cand]["prods"]):
+                        node_anchor[n.id] = cand
+                        break
+
+    # Rule 3: Parameterless ops — resolve via conservative Relax DAG interval + output shape
+    def _nearest_upstream_anchors(nid: str) -> set:
+        found, vis, st = set(), set(), [nid]
+        while st:
+            cur = st.pop()
+            for iv in g.nodes[cur].inputs:
+                if iv is None or g.values[iv].kind == "const":
+                    continue
+                pn = prod_node.get(iv)
+                if pn is None or pn in vis:
+                    continue
+                vis.add(pn)
+                if pn in node_anchor:
+                    found.add(node_anchor[pn])
+                else:
+                    st.append(pn)
+        return found
+
+    def _nearest_downstream_anchors(nid: str) -> set:
+        found, vis, st = set(), set(), [nid]
+        while st:
+            cur = st.pop()
+            for ov in g.nodes[cur].outputs:
+                for cn in cons_nodes.get(ov, ()):
+                    if cn in vis:
+                        continue
+                    vis.add(cn)
+                    if cn in node_anchor:
+                        found.add(node_anchor[cn])
+                    else:
+                        st.append(cn)
+        return found
+
+    node_calls: Dict[str, List[int]] = {}
+    node_interior: Dict[str, List[int]] = {}
+    for n in g.topo_order():
+        if n.id in node_anchor:
+            node_calls[n.id] = [node_anchor[n.id]]
+            node_interior[n.id] = [node_anchor[n.id]]
+            continue
+        up = _nearest_upstream_anchors(n.id)
+        dn = _nearest_downstream_anchors(n.id)
+        if not up and not dn:
+            continue
+        fwd = _reach_fwd(up) if up else {c["idx"] for c in calls if not c["pure_const"]}
+        bwd = _reach_bwd(dn) if dn else {c["idx"] for c in calls if not c["pure_const"]}
+        # Provably fail-closed conservative interval: keep EVERY kernel in `fwd & bwd`
+        # (including both `up` and `dn`), because a parameterless op could be fused into
+        # either its upstream producer or its downstream consumer (even across shape changes).
+        interval = sorted(i for i in (fwd & bwd) if not calls[i]["pure_const"])
+        if interval:
+            node_calls[n.id] = interval
+            strict_mid = [i for i in interval if i not in up and i not in dn]
+            if strict_mid:
+                node_interior[n.id] = strict_mid
+
+    # 4. Attach per-node `node_cuda_sha256` and verified per-kernel TIR reduction metadata
+    for nid, n in g.nodes.items():
+        cidxs = node_calls.get(nid)
+        if not cidxs:
+            continue
+        shas = [calls[i]["sha"] for i in cidxs]
+        if any(s is None for s in shas):
+            continue
+        node_sha = (
+            shas[0] if len(shas) == 1
+            else hashlib.sha256(repr(("tvm_kernel_set_v1", tuple(shas))).encode()).hexdigest()
+        )
+        n_impl = dict(n.meta.get("impl") or base_impl)
+        n_impl["node_cuda_sha256"] = node_sha
+        n_impl["tvm_kernels"] = [calls[i]["kname"] for i in cidxs]
+        if all(calls[i]["serial"] is True for i in cidxs):
+            n_impl["tir_all_serial_reductions"] = True
+        else:
+            mids = node_interior.get(nid) or []
+            if len(mids) == 1 and calls[mids[0]]["red_tree"] is not None:
+                c0 = calls[mids[0]]
+                out_shp = tuple(g.values[n.outputs[0]].shape) if n.outputs else None
+                if len(cidxs) == 1 or (out_shp is not None and c0["out_shape"] == out_shp):
+                    n_impl["tir_reduction_tree"] = dict(c0["red_tree"])
+        n.meta["impl"] = n_impl
+
+
 def _extract_compiled(c, example_inputs, name, check=True):
     import torch
     meta = getattr(c, "meta", None) or {}
@@ -874,6 +1344,13 @@ def _extract_compiled(c, example_inputs, name, check=True):
                                              program=c, check=check)
     if c.compiler in ("triton", "tilelang"):
         impl = {"backend": c.compiler, **dict(c.options)}
+        if meta.get("custom_kernel_all_ops"):
+            g = TorchExportFrontend().extract(
+                model, example_inputs=example_inputs, impl=impl, name=label,
+                node_impl=lambda n, name_, ops: dict(impl), program=c, check=check,
+            )
+            g.meta["kernel_trace"] = {"calls": len(g.nodes), "kernel": len(g.nodes), "fallback": 0}
+            return g
         trace = meta.get("kernel_trace")
         if trace is None:
             raise ExtractionError(f"compiled {c.compiler} program has no kernel_trace: cannot "
@@ -887,6 +1364,19 @@ def _extract_compiled(c, example_inputs, name, check=True):
         g.meta["kernel_trace"] = labels.stats
         return g
     if c.compiler == "onnxruntime_gpu":
+        if meta.get("extract_mode") == "torch_export" and model is not None:
+            impl = {
+                "backend": "onnxruntime_gpu",
+                **dict(c.options),
+                "weight_folding": True,
+                "ort_version": meta.get("ort_version"),
+            }
+            g = TorchExportFrontend().extract(
+                model, example_inputs=example_inputs, impl=impl, name=label,
+                node_impl=lambda n, name_, ops: dict(impl), program=c, check=check,
+            )
+            g.meta["ort_optimized_onnx"] = meta.get("ort_optimized_onnx")
+            return g
         path = meta.get("ort_optimized_onnx")
         if not path or not os.path.isfile(path):
             raise ExtractionError("compiled ORT program has no saved optimized graph "
@@ -925,11 +1415,35 @@ def _extract_compiled(c, example_inputs, name, check=True):
             "cuda_sha256": summary.get("cuda_sha256"),
             "nvcc": summary.get("nvcc"),
             "device": summary.get("device"),
+            "tvm_version": meta.get("tvm_version"),
         }
         g = TorchExportFrontend().extract(model, example_inputs=example_inputs, impl=impl,
-                                          name=label, node_impl=lambda n, name_, ops: impl,
+                                          name=label, node_impl=lambda n, name_, ops: dict(impl),
                                           program=c, check=check)
+        _attach_tvm_per_kernel_hashes(g, meta.get("tvm_lowered"), meta.get("tvm_cuda_source") or "", impl)
         g.meta["tvm_tir_summary"] = summary
+        return g
+    if c.compiler == "mlir":
+        if model is None:
+            raise ExtractionError("compiled mlir program has no source_model")
+        impl = {
+            "backend": "mlir",
+            **dict(c.options),
+            "weight_folding": True,
+            "iree_version": meta.get("iree_version"),
+            "cuda_target": meta.get("cuda_target"),
+            "vmfb_sha256": meta.get("vmfb_sha256"),
+        }
+        g = TorchExportFrontend().extract(
+            model, example_inputs=example_inputs, impl=impl, name=label,
+            node_impl=lambda n, name_, ops: dict(impl), program=c, check=check,
+        )
+        g.meta["mlir_meta"] = {
+            "iree_version": meta.get("iree_version"),
+            "cuda_target": meta.get("cuda_target"),
+            "opt_level": meta.get("opt_level"),
+            "vmfb_sha256": meta.get("vmfb_sha256"),
+        }
         return g
     raise Unimplemented(f"graph extraction for {c.compiler} artifacts is not implemented "
                         "(TensorRT engines expose no dataflow graph yet)")

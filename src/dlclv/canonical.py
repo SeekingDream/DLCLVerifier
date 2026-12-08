@@ -473,6 +473,26 @@ def _aten_adaptive_avg_pool(L, A):
     return L.opaque("adaptive pooling to a size other than 1")
 
 
+def _aten_linalg_vector_norm(L, A):
+    x = A("self")
+    if A("dtype") is not None:
+        x = L.cast(x, A("dtype"))
+    p = float(A("ord", 2.0))
+    dims = A("dim") if "dim" in L.node.attrs else None
+    if isinstance(dims, int):
+        dims = [dims]
+    axes = dims if dims is not None else range(len(L.shape(x)))
+    kd = bool(A("keepdim", False))
+    if p == 2.0:
+        sq = L.binary("mul", x, x, L.out_dtype())
+        s = L.reduce("reduce_sum", sq, axes, kd, L.out_shape())
+        return {0: L.unary("sqrt", s)}
+    if p == 1.0:
+        ax = L.unary("abs", x)
+        return {0: L.reduce("reduce_sum", ax, axes, kd, L.out_shape())}
+    return L.opaque(f"linalg_vector_norm ord={p}")
+
+
 def _aten_reduce(op):
     def rule(L, A):
         x = A("self")
@@ -588,6 +608,23 @@ def _aten_index_select(L, A):
                       {"axis": A("dim") % len(L.shape(x))})}
 
 
+def _aten_index(L, A):
+    x = A("self")
+    indices = A("indices")
+    if not isinstance(indices, (list, tuple)):
+        return L.opaque("index without list indices")
+    non_none = [(axis, idx) for axis, idx in enumerate(indices) if idx is not None]
+    if len(non_none) != 1:
+        return L.opaque("multi-tensor index")
+    axis, idx = non_none[0]
+    if not isinstance(idx, str) or np.dtype(L.dtype(idx)).kind not in ("i", "u"):
+        return L.opaque("non-integer index")
+    xs, ishp = L.shape(x), L.shape(idx)
+    if xs[:axis] + ishp + xs[axis + 1:] != L.out_shape():
+        return L.opaque("index shape mismatch")
+    return {0: L.emit("gather", [x, idx], L.out_shape(), L.dtype(x), {"axis": axis})}
+
+
 def _aten_pad(L, A):
     x = A("self") if "self" in L.node.attrs else A("input")
     mode = A("mode", "constant")
@@ -606,6 +643,19 @@ def _aten_pad(L, A):
 def _aten_clamp(L, A):
     x = A("self")
     lo, hi = A("min"), A("max")
+    lo = None if lo is None else (lo if isinstance(lo, str) else L.scalar(lo, L.dtype(x)))
+    hi = None if hi is None else (hi if isinstance(hi, str) else L.scalar(hi, L.dtype(x)))
+    y = x
+    if lo is not None:
+        y = L.binary("max", y, lo)
+    if hi is not None:
+        y = L.binary("min", y, hi)
+    return {0: y}
+
+
+def _aten_hardtanh(L, A):
+    x = A("self")
+    lo, hi = A("min_val", -1.0), A("max_val", 1.0)
     lo = None if lo is None else (lo if isinstance(lo, str) else L.scalar(lo, L.dtype(x)))
     hi = None if hi is None else (hi if isinstance(hi, str) else L.scalar(hi, L.dtype(x)))
     y = x
@@ -664,8 +714,11 @@ ATEN_RULES: Dict[str, Callable] = {
     "aten.log_softmax": _aten_softmax("log_softmax"),
     "aten._log_softmax": _aten_softmax("log_softmax"),
     "aten.embedding": _aten_embedding, "aten.index_select": _aten_index_select,
+    "aten.index": _aten_index,
     "aten.constant_pad_nd": _aten_pad, "aten.pad": _aten_pad,
-    "aten.clamp": _aten_clamp, "aten.clip": _aten_clamp, "aten.hardtanh": None,
+    "aten.clamp": _aten_clamp, "aten.clip": _aten_clamp, "aten.hardtanh": _aten_hardtanh,
+    "aten.clamp_min": _aten_clamp, "aten.clamp_max": _aten_clamp,
+    "aten.linalg_vector_norm": _aten_linalg_vector_norm,
 }
 ATEN_RULES = {k: v for k, v in ATEN_RULES.items() if v is not None}
 
@@ -1434,6 +1487,89 @@ def _recognize_gelu(k: TensorGraph) -> bool:
     return changed
 
 
+def _match_rms_norm(k: TensorGraph, n: Node):
+    """Match `x * rsqrt(reduce_mean(x^2, axes, keepdim=True) + eps)` optionally scaled by
+    a constant weight `w`: `mul([w, x, rsqrt(...)])` or `mul([x, rsqrt(...)])`."""
+    if n.op != "mul" or len(n.inputs) not in (2, 3):
+        return None
+    for idx_r, r_vid in enumerate(n.inputs):
+        rsq = k.producer(r_vid)
+        if rsq is None or rsq.op != "rsqrt" or len(rsq.inputs) != 1:
+            continue
+        add_n = k.producer(rsq.inputs[0])
+        if add_n is None or add_n.op != "add" or len(add_n.inputs) != 2:
+            continue
+        eps, mean_vid = None, None
+        for j in (0, 1):
+            sc = _scalar_const(k, add_n.inputs[j])
+            if sc is not None and sc > 0:
+                eps = float(sc)
+                mean_vid = add_n.inputs[1 - j]
+                break
+        if eps is None or mean_vid is None:
+            continue
+        mean_n = k.producer(mean_vid)
+        if mean_n is None or mean_n.op != "reduce_mean" or not mean_n.attrs.get("keepdim", False):
+            continue
+        axes = tuple(mean_n.attrs.get("axes") or ())
+        if not axes:
+            continue
+        sq_n = k.producer(mean_n.inputs[0])
+        if sq_n is None:
+            continue
+        if sq_n.op == "pow" and len(sq_n.inputs) == 2 and _scalar_const(k, sq_n.inputs[1]) == 2:
+            x = sq_n.inputs[0]
+        elif sq_n.op == "mul" and len(sq_n.inputs) == 2 and sq_n.inputs[0] == sq_n.inputs[1]:
+            x = sq_n.inputs[0]
+        else:
+            continue
+        others = [v for i, v in enumerate(n.inputs) if i != idx_r]
+        if x not in others:
+            continue
+        if len(others) == 1:
+            w = None
+        else:
+            w_cand = [v for v in others if v != x]
+            if len(w_cand) != 1 or k.values[w_cand[0]].kind != "const":
+                continue
+            w = w_cand[0]
+        if k.values[x].shape != k.values[n.outputs[0]].shape:
+            continue
+        return x, w, axes, eps, [n, rsq, add_n, mean_n, sq_n]
+    return None
+
+
+def _recognize_rms_norm(k: TensorGraph) -> bool:
+    changed = False
+    for n in list(k.topo_order()):
+        if n.id not in k.nodes or n.op != "mul":
+            continue
+        m = _match_rms_norm(k, n)
+        if m is None:
+            continue
+        x, w, axes, eps, nodes = m
+        inside = {p.id for p in nodes}
+        internal = [v for p in nodes[1:] for v in p.outputs]
+        if any(v in k.outputs or any(c.id not in inside for c in k.consumers(v))
+               for v in internal):
+            continue
+        origins = set()
+        for p in nodes:
+            origins |= set(p.meta.get("origins", ()))
+        out = n.outputs[0]
+        for p in nodes:
+            if p.id in k.nodes:
+                k.remove_node(p.id)
+        ins = [x, w] if w is not None else [x]
+        k.add_node(Node(k.fresh("k"), "rms_norm", ins, [out], {"axes": axes, "eps": eps},
+                        source=n.source, meta={"origins": origins}))
+        changed = True
+    if changed:
+        k.reorder()
+        k.dead_code_elimination()
+    return changed
+
+
 def canonicalize(src: TensorGraph, fold_constants=True, normalize_arith=True,
                  flatten=True, recognize_idioms=True) -> TensorGraph:
     """Lower `src` to a canonical graph and apply the exact rewrites."""
@@ -1479,6 +1615,7 @@ def canonicalize(src: TensorGraph, fold_constants=True, normalize_arith=True,
             changed |= _hoist_scalars_from_matmul(k)
         if recognize_idioms:
             changed |= _recognize_gelu(k)
+            changed |= _recognize_rms_norm(k)
         k.dead_code_elimination()
         if not changed:
             break

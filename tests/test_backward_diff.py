@@ -168,3 +168,60 @@ def test_backward_block_skip_cnn_sound():
     assert r_old.status == "bounded" and r_new.status == "bounded"
     assert r_new.certified_bound >= emp, f"UNSOUND: {r_new.certified_bound} < {emp}"
     assert r_new.certified_bound <= r_old.certified_bound * (1.0 + 1e-6)
+
+
+class _WideSkipCNN(nn.Module):
+    """Residual CNN with intermediate feature maps > 256 elements to exercise shared-alpha CROWN."""
+    def __init__(self):
+        super().__init__()
+        self.c1 = nn.Conv2d(1, 8, 3, padding=1)   # 8*8*8 = 512 > 256
+        self.c2 = nn.Conv2d(8, 8, 3, padding=1)
+        self.c3 = nn.Conv2d(8, 8, 3, padding=1)
+        self.fc = nn.Linear(8 * 8 * 8, 4)
+
+    def forward(self, x):
+        h0 = torch.relu(self.c1(x))
+        h1 = torch.relu(self.c2(h0))
+        h2 = torch.relu(self.c3(h1) + h0)
+        return self.fc(h2.flatten(1))
+
+
+def test_shared_alpha_cnn_and_ke2_mirror_sound():
+    """Verify:
+    1) Shared-alpha CROWN runs on wide (>256) CNN layers and tightens V soundly.
+    2) KE2==KE1 mirroring triggers when D==0 across identical programs."""
+    from dlclv.backward_diff import BackwardBlockAnalyzer
+    from dlclv.certifier import CertifierConfig
+
+    torch.manual_seed(11)
+    m = _WideSkipCNN().eval()
+    dom = _box_domain(torch.zeros(1, 8, 8), torch.ones(1, 8, 8), "wide_cnn_box")
+    x = (torch.full((1, 1, 8, 8), 0.5),)
+    emp = _empirical_exact_diff(m, dom, n_samples=100)
+
+    # 1) Shared-alpha CROWN on exact-ref (exercises wide >256 layers)
+    cert = TensorProgramCertifier(
+        m, m, dom,
+        {"method": "backward_block", "reference": "exact", "assume_sum_of_products_conv": True,
+         "zonotope_generators": 0, "backward_alpha_steps": 12, "backward_shared_alpha_rows": 32},
+    )
+    match = cert.match()
+    cfg = CertifierConfig(
+        method="backward_block", reference="exact", assume_sum_of_products_conv=True,
+        zonotope_generators=0, backward_alpha_steps=12, backward_shared_alpha_rows=32,
+    )
+    an = BackwardBlockAnalyzer(match, dom, cfg, x)
+    triples = an.run()
+    bound = max(t[2] for t in triples)
+    assert bound >= emp, f"UNSOUND shared-alpha CROWN: {bound} < {emp}"
+    assert an.stats["shared_alpha_layers"] > 0, "Expected shared-alpha CROWN to tighten >256 CNN layers"
+
+    # 2) Identical two-program mode (D==0): KE2 mirrors KE1 cleanly and certifies 0.0
+    cfg_same = CertifierConfig(
+        method="backward_block", assume_sum_of_products_conv=True,
+        zonotope_generators=0, backward_alpha_steps=4, backward_shared_alpha_rows=16,
+    )
+    an_same = BackwardBlockAnalyzer(match, dom, cfg_same, x)
+    triples_same = an_same.run()
+    assert max(t[2] for t in triples_same) == 0.0
+    assert an_same.stats["ke2_mirrored_passes"] > 0, "Expected KE2==KE1 mirroring when D==0"

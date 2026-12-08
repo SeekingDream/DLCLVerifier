@@ -162,16 +162,66 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
       ``(lam_u, lam_l, a_u, a_l, alpha)`` for strictly tighter certified semantic drift.
     """
 
-    def __init__(self, match, domain, config, examples):
+    def __init__(self, match, domain, config, examples, relu_splits: Optional[Dict[str, Dict[int, int]]] = None):
         super().__init__(match, domain, config, examples)
         self.opt_steps = int(getattr(config, "backward_opt_steps", 25))
         self.alpha_steps = int(getattr(config, "backward_alpha_steps", 12))
         self.inter_window = int(getattr(config, "backward_inter_window", 0))
+        self.shared_alpha_rows = int(getattr(config, "backward_shared_alpha_rows", 64))
+        self.relu_splits: Dict[str, Dict[int, int]] = {
+            nid: dict(m) for nid, m in (relu_splits or {}).items() if m
+        }
+        self._split_inputs: Dict[str, List[Tuple[int, int]]] = {}
+        for nid, smap in self.relu_splits.items():
+            n = self.k.nodes.get(nid)
+            if n is not None and n.op == "relu" and n.inputs and n.inputs[0] is not None:
+                self._split_inputs.setdefault(n.inputs[0], []).extend(sorted(smap.items()))
+        self.infeasible: bool = False
         self._mp_idx_cache: Dict[str, tuple] = {}
+        self._shared_alphas_u: Dict[str, object] = {}
+        self._shared_alphas_l: Dict[str, object] = {}
         self.stats["coupled_opt_seconds"] = 0.0
         self.stats["alpha_crown_seconds"] = 0.0
         self.stats["skipped_inter_tensors"] = 0
+        self.stats["shared_alpha_layers"] = 0
+        self.stats["ke2_mirrored_passes"] = 0
         self._build_consumer_map()
+
+    def _apply_split_clamp(self, vid, lo, hi):
+        """Apply branch ReLU split constraints (`z_j >= 0` for s=+1, `z_j <= 0` for s=-1)
+        to pre-ReLU exact range `[lo, hi]` and detect provably infeasible branches."""
+        sp = self._split_inputs.get(vid)
+        if not sp:
+            return lo, hi
+        torch = _torch()
+        lo_f = lo.reshape(-1).clone()
+        hi_f = hi.reshape(-1).clone()
+        for j, s in sp:
+            if s > 0:
+                if float(hi_f[j].item()) < -1e-9:
+                    self.infeasible = True
+                lo_f[j] = torch.maximum(lo_f[j], torch.zeros_like(lo_f[j]))
+                if float(lo_f[j].item()) > float(hi_f[j].item()):
+                    hi_f[j] = lo_f[j]
+            else:
+                if float(lo_f[j].item()) > 1e-9:
+                    self.infeasible = True
+                hi_f[j] = torch.minimum(hi_f[j], torch.zeros_like(hi_f[j]))
+                if float(lo_f[j].item()) > float(hi_f[j].item()):
+                    lo_f[j] = hi_f[j]
+        return lo_f.reshape(lo.shape), hi_f.reshape(hi.shape)
+
+    def exact_range(self, vid):
+        lo, hi = super().exact_range(vid)
+        if vid in self._split_inputs:
+            return self._apply_split_clamp(vid, lo, hi)
+        return lo, hi
+
+    def _exact_range_any(self, vid):
+        lo, hi = super()._exact_range_any(vid)
+        if vid in self._split_inputs:
+            return self._apply_split_clamp(vid, lo, hi)
+        return lo, hi
 
     def _build_consumer_map(self):
         """Precompute downstream consumer classes for every tensor value in `self.k`
@@ -265,31 +315,67 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
 
     # ---- Alpha-CROWN for tightening activation bounds [l_k, u_k] ----
 
-    def alpha_crown_bounds(self, vid, rows, window=None, cur_unit=None, steps: int = 12):
-        """Alpha-CROWN backward pass optimizing unstable ReLU lower slopes `alpha in [0, 1]`
-        to tighten `[L, U]` on the shared exact function `F(x)` for `rows`."""
+    def _select_shared_alpha_rows(self, shp: tuple, rows, v_rad, max_rows: int):
+        """Select up to `max_rows` high-impact target rows for shared-alpha optimization.
+        On 4D CNN feature maps `(N, C, H, W)`, stratifies across the worst channels first
+        so shared ReLU slopes tighten the full feature map rather than one spatial cluster."""
+        torch = _torch()
+        if rows.numel() <= max_rows:
+            return rows
+        vr_flat = v_rad.reshape(-1)
+        if len(shp) == 4 and shp[1] >= 2:
+            C = shp[1]
+            spatial = shp[2] * shp[3]
+            # Channel index of each active row (works for N=1 and batched N>=1)
+            ch_of = (rows // spatial) % C
+            vals = vr_flat[rows]
+            # Sort active rows by descending radius; pick the first (worst) row per channel
+            order = torch.argsort(vals, descending=True)
+            sorted_rows = rows[order]
+            sorted_ch = ch_of[order].tolist()
+            picked = []
+            seen_ch = set()
+            leftover = []
+            for r_val, c_val in zip(sorted_rows.tolist(), sorted_ch):
+                if c_val not in seen_ch and len(picked) < max_rows:
+                    seen_ch.add(c_val)
+                    picked.append(r_val)
+                else:
+                    leftover.append(r_val)
+                if len(picked) >= max_rows:
+                    break
+            if len(picked) < max_rows and leftover:
+                picked.extend(leftover[: max_rows - len(picked)])
+            return torch.tensor(picked, dtype=rows.dtype, device=rows.device)
+        _, top_idx = torch.topk(vr_flat[rows], max_rows, largest=True)
+        return rows[top_idx]
+
+    def _optimize_dual_alphas(
+        self,
+        vid,
+        opt_rows,
+        nodes,
+        relu_nodes,
+        *,
+        steps: int,
+        warm_start: bool = True,
+    ):
+        """Optimize independent ReLU lower slopes `(alpha_u, alpha_l) in [0, 1]^2` — and, when
+        branch ReLU splits are active (`self.relu_splits`), beta-CROWN Lagrange multipliers
+        `(beta_u, beta_l) >= 0` — on `opt_rows` using Adam with cosine LR decay.
+
+        Returns `(eval_pass_fn, heur_au, heur_al, best_au, best_al, best_bu, best_bl, improved)`."""
         torch = _torch()
         k = self.k
-        nodes, seen = self._ancestors(vid, window, cur_unit=cur_unit)
-        relu_nodes = []
-        for nid in nodes:
-            n = k.nodes[nid]
-            if n.op == "relu" and n.inputs[0] is not None and k.values[n.inputs[0]].kind != "const":
-                lo, hi = self._exact_range_any(n.inputs[0])
-                if bool(((lo < 0) & (hi > 0) & torch.isfinite(lo) & torch.isfinite(hi)).any()):
-                    relu_nodes.append(nid)
-        if not relu_nodes or steps <= 0 or rows.numel() > 1024:
-            return self.crown_bounds(vid, rows, window=window, cur_unit=cur_unit)
-
-        t0 = time.time()
         shape = tuple(k.values[vid].shape)
         numel = int(np.prod(shape)) if shape else 1
-        Bn = int(rows.numel())
-        c0_rows = self.c0[vid].double().reshape(-1)[rows]
+        Bn = int(opt_rows.numel())
+        c0_rows = self.c0[vid].double().reshape(-1)[opt_rows]
 
-        # Precompute fixed ReLU data & initialize alpha at heuristic 1[u > -l]
+        # Precompute fixed ReLU data & heuristic initialization 1[lo + hi > 0]
         relu_info = {}
-        alpha_params: Dict[str, object] = {}
+        heur_u: Dict[str, object] = {}
+        heur_l: Dict[str, object] = {}
         for nid in relu_nodes:
             inp = k.nodes[nid].inputs[0]
             lo, hi = self._exact_range_any(inp)
@@ -302,19 +388,46 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
             lam = torch.where(act, torch.ones_like(hi),
                               torch.where(uns_f, hi / denom, torch.zeros_like(hi)))
             mu = torch.where(uns_f, (-hi * lo) / denom, torch.zeros_like(hi))
-            d_mu_u = (lam * cz + mu - cy).clamp(min=0.0)
+            # Exact deviation-coordinate biases (no clamp needed when split pushes c0 outside [lo, hi])
+            d_mu_u = torch.where(uns_f, (lam * cz + mu - cy).clamp(min=0.0), lam * cz - cy)
             init_a = torch.where(act, torch.ones_like(hi),
                                  torch.where(uns_f & ((lo + hi) > 0), torch.ones_like(hi),
                                              torch.zeros_like(hi)))
             relu_info[nid] = (inp, act, uns_f, cz, cy, lam, d_mu_u)
-            alpha_params[nid] = init_a.clone().detach().requires_grad_(True)
+            heur_u[nid] = init_a
+            heur_l[nid] = init_a
+
+        # Collect active beta-CROWN split constraints on ancestor ReLU nodes
+        split_meta: Dict[str, tuple] = {}
+        zero_bu: Dict[str, object] = {}
+        zero_bl: Dict[str, object] = {}
+        for nid in nodes:
+            smap = self.relu_splits.get(nid)
+            if not smap:
+                continue
+            inp = k.nodes[nid].inputs[0]
+            if inp is None or k.values[inp].kind == "const":
+                continue
+            idxs = torch.tensor(list(smap.keys()), dtype=torch.long, device=self.dev)
+            signs = torch.tensor(list(smap.values()), dtype=torch.float64, device=self.dev)
+            cz_sp = self.c0[inp].double().reshape(-1)[idxs]
+            in_shape = tuple(k.values[inp].shape)
+            split_meta[nid] = (inp, idxs, signs, cz_sp, in_shape)
+            zero_bu[nid] = torch.zeros((Bn, idxs.numel()), dtype=torch.float64, device=self.dev)
+            zero_bl[nid] = torch.zeros((Bn, idxs.numel()), dtype=torch.float64, device=self.dev)
 
         eye = torch.zeros((Bn, numel), dtype=torch.float64, device=self.dev)
-        eye[torch.arange(Bn, device=self.dev), rows] = 1.0
+        eye[torch.arange(Bn, device=self.dev), opt_rows] = 1.0
         eye_sh = eye.reshape((Bn,) + shape)
         saved_cdt = self.cdt
 
-        def eval_pass(alphas: Dict[str, object], dtype):
+        def eval_pass(
+            au_map: Dict[str, object],
+            al_map: Dict[str, object],
+            dtype,
+            bu_map: Optional[Dict[str, object]] = None,
+            bl_map: Optional[Dict[str, object]] = None,
+        ):
             self.cdt = dtype
             cu = {vid: eye_sh.to(dtype)}
             cl = {vid: eye_sh.to(dtype)}
@@ -333,28 +446,53 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
                         continue
                     if nid in relu_info:
                         _, act, uns_f, cz, cy, lam, d_mu_u = relu_info[nid]
-                        alp = torch.where(act, torch.ones_like(cz),
-                                          torch.where(uns_f, alphas[nid].clamp(0.0, 1.0),
-                                                      torch.zeros_like(cz)))
-                        d_mu_l = (alp * cz - cy).clamp(max=0.0)
+                        alp_u = torch.where(act, torch.ones_like(cz),
+                                            torch.where(uns_f, au_map[nid].clamp(0.0, 1.0),
+                                                        torch.zeros_like(cz)))
+                        alp_l = torch.where(act, torch.ones_like(cz),
+                                            torch.where(uns_f, al_map[nid].clamp(0.0, 1.0),
+                                                        torch.zeros_like(cz)))
+                        d_mu_lu = torch.where(uns_f, (alp_u * cz - cy).clamp(max=0.0), alp_u * cz - cy)
+                        d_mu_ll = torch.where(uns_f, (alp_l * cz - cy).clamp(max=0.0), alp_l * cz - cy)
                     else:
                         lo, hi = self._exact_range_any(inp)
+                        cz = self.c0[inp].double()
+                        cy = torch.relu(cz)
                         act = lo >= 0
                         lam = torch.where(act, torch.ones_like(lo), torch.zeros_like(lo))
-                        alp = lam
-                        d_mu_u = torch.zeros_like(lo)
-                        d_mu_l = torch.zeros_like(lo)
-                    lam_c, alp_c = lam.to(dtype), alp.to(dtype)
+                        alp_u = alp_l = lam
+                        d_mu_u = d_mu_lu = d_mu_ll = lam * cz - cy
+                    lam_c = lam.to(dtype)
+                    alp_uc, alp_lc = alp_u.to(dtype), alp_l.to(dtype)
                     if aU is not None:
                         aUp, aUn = aU.clamp(min=0), aU.clamp(max=0)
-                        bu = bu + (aUp.double() * d_mu_u + aUn.double() * d_mu_l).reshape(Bn, -1).sum(1)
-                        gU = aUp * lam_c + aUn * alp_c
+                        bu = bu + (aUp.double() * d_mu_u + aUn.double() * d_mu_lu).reshape(Bn, -1).sum(1)
+                        gU = aUp * lam_c + aUn * alp_uc
                         cu[inp] = cu[inp] + gU if inp in cu else gU
                     if aL is not None:
                         aLp, aLn = aL.clamp(min=0), aL.clamp(max=0)
-                        bl = bl + (aLp.double() * d_mu_l + aLn.double() * d_mu_u).reshape(Bn, -1).sum(1)
-                        gL = aLp * alp_c + aLn * lam_c
+                        bl = bl + (aLp.double() * d_mu_ll + aLn.double() * d_mu_u).reshape(Bn, -1).sum(1)
+                        gL = aLp * alp_lc + aLn * lam_c
                         cl[inp] = cl[inp] + gL if inp in cl else gL
+                    # beta-CROWN Lagrange multipliers on split constraints s_j * z_j >= 0:
+                    #   upper: +beta_u * s_j * z_j >= 0  (adds +s_j*beta_u to cu[inp], +s_j*beta_u*c0 to bu)
+                    #   lower: -beta_l * s_j * z_j <= 0  (adds -s_j*beta_l to cl[inp], -s_j*beta_l*c0 to bl)
+                    if nid in split_meta and bu_map is not None and bl_map is not None:
+                        _, idxs, signs, cz_sp, in_shp = split_meta[nid]
+                        b_u = bu_map[nid].clamp(min=0.0)
+                        b_l = bl_map[nid].clamp(min=0.0)
+                        su = b_u * signs.unsqueeze(0)   # (Bn, K_sp)
+                        sl = b_l * signs.unsqueeze(0)
+                        if inp in cu:
+                            bu = bu + (su * cz_sp.unsqueeze(0)).sum(1)
+                            delta_u = torch.zeros((Bn, int(np.prod(in_shp))), dtype=dtype, device=self.dev)
+                            delta_u = delta_u.scatter_add(1, idxs.unsqueeze(0).expand(Bn, -1), su.to(dtype))
+                            cu[inp] = cu[inp] + delta_u.reshape((Bn,) + in_shp)
+                        if inp in cl:
+                            bl = bl - (sl * cz_sp.unsqueeze(0)).sum(1)
+                            delta_l = torch.zeros((Bn, int(np.prod(in_shp))), dtype=dtype, device=self.dev)
+                            delta_l = delta_l.scatter_add(1, idxs.unsqueeze(0).expand(Bn, -1), (-sl).to(dtype))
+                            cl[inp] = cl[inp] + delta_l.reshape((Bn,) + in_shp)
                     continue
                 if n.op == "max_pool":
                     inp = n.inputs[0]
@@ -401,47 +539,170 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
                 if v in self.c0 and self._bounds_of(v) is not None:
                     lv, hv = self._exact_range_any(v)
                     cv = self.c0[v].double()
-                    dl, dh = (lv - cv).clamp(max=0.0), (hv - cv).clamp(min=0.0)
+                    dl, dh = lv - cv, hv - cv
                     bu = bu + (aU.clamp(min=0).double() * dh + aU.clamp(max=0).double() * dl).reshape(Bn, -1).sum(1)
             for v, aL in cl.items():
                 if v in self.c0 and self._bounds_of(v) is not None:
                     lv, hv = self._exact_range_any(v)
                     cv = self.c0[v].double()
-                    dl, dh = (lv - cv).clamp(max=0.0), (hv - cv).clamp(min=0.0)
+                    dl, dh = lv - cv, hv - cv
                     bl = bl + (aL.clamp(min=0).double() * dl + aL.clamp(max=0).double() * dh).reshape(Bn, -1).sum(1)
             return c0_rows + bl, c0_rows + bu
 
+        opt_dt = torch.float32 if saved_cdt != torch.float64 else torch.float64
         try:
-            # Optimize alpha in fast FP32 on GPU (64x faster conv_transpose2d than FP64),
-            # then run ONE exact no-grad certification pass in FP64 with outward safety margin.
-            opt_dt = torch.float32 if self.cdt != torch.float64 else torch.float64
-            opt = torch.optim.Adam(list(alpha_params.values()), lr=0.15)
-            best_loss = float("inf")
-            best_alphas = {nid: p.detach().clone() for nid, p in alpha_params.items()}
             with torch.no_grad():
-                base_l, base_u = eval_pass(best_alphas, torch.float64)
+                hl, hu = eval_pass(heur_u, heur_l, opt_dt, zero_bu, zero_bl)
+                hw = (hu - hl).clamp(min=0.0)
+                heur_metric = float((hw.mean() + 0.5 * hw.max()).detach())
+
+            start_u = {nid: p.clone() for nid, p in heur_u.items()}
+            start_l = {nid: p.clone() for nid, p in heur_l.items()}
+            best_metric = heur_metric
+
+            if warm_start and not split_meta and all(nid in self._shared_alphas_u for nid in relu_nodes):
+                cand_u = {nid: self._shared_alphas_u[nid] for nid in relu_nodes}
+                cand_l = {nid: self._shared_alphas_l[nid] for nid in relu_nodes}
+                with torch.no_grad():
+                    wl, wu = eval_pass(cand_u, cand_l, opt_dt, zero_bu, zero_bl)
+                    ww = (wu - wl).clamp(min=0.0)
+                    warm_metric = float((ww.mean() + 0.5 * ww.max()).detach())
+                if math.isfinite(warm_metric) and warm_metric < best_metric:
+                    best_metric = warm_metric
+                    start_u = {nid: p.clone() for nid, p in cand_u.items()}
+                    start_l = {nid: p.clone() for nid, p in cand_l.items()}
+
+            au_params = {nid: p.detach().clone().requires_grad_(True) for nid, p in start_u.items()}
+            al_params = {nid: p.detach().clone().requires_grad_(True) for nid, p in start_l.items()}
+            bu_params = {nid: p.detach().clone().requires_grad_(True) for nid, p in zero_bu.items()}
+            bl_params = {nid: p.detach().clone().requires_grad_(True) for nid, p in zero_bl.items()}
+            best_au = {nid: p.detach().clone() for nid, p in start_u.items()}
+            best_al = {nid: p.detach().clone() for nid, p in start_l.items()}
+            best_bu = {nid: p.detach().clone() for nid, p in zero_bu.items()}
+            best_bl = {nid: p.detach().clone() for nid, p in zero_bl.items()}
+
+            lr_init, lr_min = 0.30, 0.015
+            all_params = (
+                list(au_params.values()) + list(al_params.values())
+                + list(bu_params.values()) + list(bl_params.values())
+            )
+            if all_params:
+                opt = torch.optim.Adam(all_params, lr=lr_init)
+                with torch.enable_grad():
+                    for step in range(steps):
+                        # Cosine LR decay from lr_init -> lr_min for smooth convergence
+                        cos_t = 0.5 * (1.0 + math.cos(math.pi * step / max(steps, 1)))
+                        lr_now = lr_min + (lr_init - lr_min) * cos_t
+                        for pg in opt.param_groups:
+                            pg["lr"] = lr_now
+                        opt.zero_grad()
+                        ol, ou = eval_pass(au_params, al_params, opt_dt, bu_params, bl_params)
+                        width = (ou - ol).clamp(min=0.0)
+                        raw_obj = width.mean() + 0.5 * width.max()
+                        val = float(raw_obj.detach())
+                        if math.isfinite(val) and val < best_metric:
+                            best_metric = val
+                            best_au = {nid: p.detach().clamp(0.0, 1.0).clone() for nid, p in au_params.items()}
+                            best_al = {nid: p.detach().clamp(0.0, 1.0).clone() for nid, p in al_params.items()}
+                            best_bu = {nid: p.detach().clamp(min=0.0).clone() for nid, p in bu_params.items()}
+                            best_bl = {nid: p.detach().clamp(min=0.0).clone() for nid, p in bl_params.items()}
+                        if step + 1 >= steps or not raw_obj.requires_grad:
+                            break
+                        loss = raw_obj / raw_obj.detach().clamp(min=1e-12)
+                        loss.backward()
+                        opt.step()
+                        with torch.no_grad():
+                            for p in au_params.values():
+                                p.clamp_(0.0, 1.0)
+                            for p in al_params.values():
+                                p.clamp_(0.0, 1.0)
+                            for p in bu_params.values():
+                                p.clamp_(min=0.0)
+                            for p in bl_params.values():
+                                p.clamp_(min=0.0)
+        finally:
+            self.cdt = saved_cdt
+
+        improved = math.isfinite(best_metric) and best_metric < heur_metric * (1.0 - 1e-4)
+        if improved and not split_meta:
+            for nid in relu_nodes:
+                self._shared_alphas_u[nid] = best_au[nid].detach().clone()
+                self._shared_alphas_l[nid] = best_al[nid].detach().clone()
+        return eval_pass, heur_u, heur_l, best_au, best_al, best_bu, best_bl, improved
+
+    def optimize_shared_alphas(
+        self,
+        vid,
+        rows,
+        v_rad,
+        shp: tuple,
+        *,
+        window=None,
+        cur_unit=None,
+        steps: int = 12,
+        max_opt_rows: int = 64,
+    ) -> Optional[Tuple[Dict[str, object], Dict[str, object]]]:
+        """Shared-alpha CROWN optimizer for wide CNN / ResNet layers (`numel > 256`).
+        Optimizes independent ReLU lower slopes `(alpha_u, alpha_l) in [0, 1]^2` on a
+        channel-stratified top-K subset of rows; the resulting slopes are 100% sound for
+        ALL rows of `vid` when evaluated in `_batched_multi_backsub`."""
+        torch = _torch()
+        k = self.k
+        nodes, _ = self._ancestors(vid, window, cur_unit=cur_unit)
+        relu_nodes = []
+        for nid in nodes:
+            n = k.nodes[nid]
+            if n.op == "relu" and n.inputs[0] is not None and k.values[n.inputs[0]].kind != "const":
+                lo, hi = self._exact_range_any(n.inputs[0])
+                if bool(((lo < 0) & (hi > 0) & torch.isfinite(lo) & torch.isfinite(hi)).any()):
+                    relu_nodes.append(nid)
+        if not relu_nodes or steps <= 0:
+            return None
+
+        t0 = time.time()
+        opt_rows = self._select_shared_alpha_rows(shp, rows, v_rad, max_opt_rows)
+        _, _, _, best_au, best_al, _, _, improved = self._optimize_dual_alphas(
+            vid, opt_rows, nodes, relu_nodes, steps=steps, warm_start=True
+        )
+        self.stats["alpha_crown_seconds"] += time.time() - t0
+        if not improved:
+            return None
+        self.stats["shared_alpha_layers"] += 1
+        return best_au, best_al
+
+    def alpha_crown_bounds(self, vid, rows, window=None, cur_unit=None, steps: int = 12):
+        """Alpha/Beta-CROWN backward pass optimizing dual unstable ReLU lower slopes
+        `(alpha_u, alpha_l) in [0, 1]^2` (and beta-CROWN multipliers on split ReLUs)
+        to tighten `[L, U]` on `F(x)` for `rows`."""
+        torch = _torch()
+        k = self.k
+        nodes, _ = self._ancestors(vid, window, cur_unit=cur_unit)
+        relu_nodes = []
+        has_splits = any(nid in self.relu_splits for nid in nodes)
+        for nid in nodes:
+            n = k.nodes[nid]
+            if n.op == "relu" and n.inputs[0] is not None and k.values[n.inputs[0]].kind != "const":
+                lo, hi = self._exact_range_any(n.inputs[0])
+                if bool(((lo < 0) & (hi > 0) & torch.isfinite(lo) & torch.isfinite(hi)).any()):
+                    relu_nodes.append(nid)
+        if (not relu_nodes and not has_splits) or steps <= 0 or rows.numel() > 1024:
+            return self.crown_bounds(vid, rows, window=window, cur_unit=cur_unit)
+
+        t0 = time.time()
+        saved_cdt = self.cdt
+        eval_pass, heur_u, heur_l, best_au, best_al, best_bu, best_bl, _ = self._optimize_dual_alphas(
+            vid, rows, nodes, relu_nodes, steps=steps, warm_start=True
+        )
+        try:
+            with torch.no_grad():
+                base_l, base_u = eval_pass(heur_u, heur_l, torch.float64)
                 base_l = base_l - base_l.abs() * 1e-6 - 1e-12
                 base_u = base_u + base_u.abs() * 1e-6 + 1e-12
-            with torch.enable_grad():
-                for step in range(steps):
-                    opt.zero_grad()
-                    ol, ou = eval_pass(alpha_params, opt_dt)
-                    loss = (ou - ol).sum()
-                    val = float(loss.detach())
-                    if math.isfinite(val) and val < best_loss:
-                        best_loss = val
-                        best_alphas = {nid: p.detach().clamp(0.0, 1.0).clone() for nid, p in alpha_params.items()}
-                    if step + 1 >= steps or not loss.requires_grad:
-                        break
-                    loss.backward()
-                    opt.step()
-                    with torch.no_grad():
-                        for p in alpha_params.values():
-                            p.clamp_(0.0, 1.0)
-            with torch.no_grad():
-                ol, ou = eval_pass(best_alphas, torch.float64)
+                ol, ou = eval_pass(best_au, best_al, torch.float64, best_bu, best_bl)
                 ol = ol - ol.abs() * 1e-6 - 1e-12
                 ou = ou + ou.abs() * 1e-6 + 1e-12
+                if has_splits and bool((ol > ou + 1e-7).any()):
+                    self.infeasible = True
                 cand_l = torch.maximum(base_l, ol)
                 cand_u = torch.minimum(base_u, ou)
                 ok = cand_l <= cand_u
@@ -832,6 +1093,7 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
         nd_kinds: Tuple[int, ...] = (),
         window=None,
         cur_unit=None,
+        custom_alphas: Optional[Tuple[Dict[str, object], Dict[str, object]]] = None,
     ):
         """Fuse interval-Jacobian `backsub`, `crown_bounds`, and `neurodiff_backsub` for
         multiple error channels `(KE1, KE2, KD)` into a SINGLE backward graph traversal.
@@ -866,7 +1128,42 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
                 if has_uns or has_asym:
                     active_nd.append(kind)
 
+        # Zero-loss optimization when D == 0 across all ancestors: KE2's NeuroDiff backward
+        # pass has bit-for-bit identical inputs, ranges, residuals, and injections as KE1.
+        # Deduplicate KE2 from KE1 to save 2 full backward channels with zero tightness loss.
+        ke2_mirrors_ke1 = False
+        if KE1 in active_nd and KE2 in active_nd and KD not in active_nd:
+            identical = True
+            for v in seen:
+                Bv = self._bounds_of(v)
+                if Bv is not None and not bool(torch.equal(Bv[KE1], Bv[KE2])):
+                    identical = False
+                    break
+                Iv = self.inj.get(v)
+                if Iv is not None and not bool(torch.equal(Iv[KE1], Iv[KE2])):
+                    identical = False
+                    break
+                a1 = self.arng[KE1].get(v)
+                a2 = self.arng[KE2].get(v)
+                if (a1 is None) != (a2 is None):
+                    identical = False
+                    break
+                if a1 is not None and not (bool(torch.equal(a1[0], a2[0])) and bool(torch.equal(a1[1], a2[1]))):
+                    identical = False
+                    break
+            if identical:
+                for nid in nodes:
+                    R = self.residual(k, k.nodes[nid])
+                    if R is not None and not bool(torch.equal(R[KE1], R[KE2])):
+                        identical = False
+                        break
+            if identical:
+                active_nd = [kk for kk in active_nd if kk != KE2]
+                ke2_mirrors_ke1 = True
+                self.stats["ke2_mirrored_passes"] += 1
+
         # Assign slice indices inside the stacked tensor of shape (S, Bn, *shape)
+        do_crown_alpha = bool(do_crown and custom_alphas is not None)
         slot = 0
         idx_bs = None
         if do_backsub:
@@ -875,6 +1172,10 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
         idx_cr = None
         if do_crown:
             idx_cr = (slot, slot + 1)
+            slot += 2
+        idx_cr_a = None
+        if do_crown_alpha:
+            idx_cr_a = (slot, slot + 1)
             slot += 2
         idx_nd: Dict[int, Tuple[int, int]] = {}
         for kind in active_nd:
@@ -927,20 +1228,49 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
                                     torch.where(uns, torch.ones_like(hi), torch.zeros_like(hi))),
                     )
                     mu = torch.where(uns_f, (-hi * lo) / denom, torch.zeros_like(hi))
-                    alp = torch.where(
+                    alp_h = torch.where(
                         act, torch.ones_like(hi),
                         torch.where(uns_f & ((lo + hi) > 0), torch.ones_like(hi), torch.zeros_like(hi)),
                     )
                     d_mu_u = (lam * cz + mu - cy).clamp(min=0.0)
-                    neg_d_mu_l = (-(alp * cz - cy).clamp(max=0.0))
+                    neg_d_mu_lh = (-(alp_h * cz - cy).clamp(max=0.0))
+                    lam_c = lam.to(cdt)
+                    d_mu_u_r = d_mu_u.reshape(1, -1)
+                    has_u = bool(d_mu_u.any())
                     entry["cr"] = (
-                        lam.to(cdt),
-                        alp.to(cdt),
-                        d_mu_u.reshape(1, -1),
-                        neg_d_mu_l.reshape(1, -1),
-                        bool(d_mu_u.any()),
-                        bool(neg_d_mu_l.any()),
+                        lam_c,
+                        alp_h.to(cdt),
+                        alp_h.to(cdt),
+                        d_mu_u_r,
+                        neg_d_mu_lh.reshape(1, -1),
+                        neg_d_mu_lh.reshape(1, -1),
+                        has_u,
+                        bool(neg_d_mu_lh.any()),
+                        bool(neg_d_mu_lh.any()),
                     )
+                    if do_crown_alpha:
+                        if nid in custom_alphas[0]:
+                            au_c = custom_alphas[0][nid].to(device=hi.device, dtype=hi.dtype).clamp(0.0, 1.0)
+                            al_c = custom_alphas[1][nid].to(device=hi.device, dtype=hi.dtype).clamp(0.0, 1.0)
+                            alp_u = torch.where(act, torch.ones_like(hi),
+                                                torch.where(uns_f, au_c, torch.zeros_like(hi)))
+                            alp_l = torch.where(act, torch.ones_like(hi),
+                                                torch.where(uns_f, al_c, torch.zeros_like(hi)))
+                            neg_d_mu_lu = (-(alp_u * cz - cy).clamp(max=0.0))
+                            neg_d_mu_ll = (-(alp_l * cz - cy).clamp(max=0.0))
+                            entry["cr_a"] = (
+                                lam_c,
+                                alp_u.to(cdt),
+                                alp_l.to(cdt),
+                                d_mu_u_r,
+                                neg_d_mu_lu.reshape(1, -1),
+                                neg_d_mu_ll.reshape(1, -1),
+                                has_u,
+                                bool(neg_d_mu_lu.any()),
+                                bool(neg_d_mu_ll.any()),
+                            )
+                        else:
+                            entry["cr_a"] = entry["cr"]
                 nd_ent = {}
                 for kind in active_nd:
                     l1, u1, l2, u2 = self._relu_pair_ranges(inp, kind)
@@ -1011,6 +1341,12 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
             acc_bs = torch.zeros((5, Bn), dtype=torch.float64, device=self.dev) if do_backsub else None
             bu_cr = torch.zeros(Bn, dtype=torch.float64, device=self.dev) if do_crown else None
             bl_cr = torch.zeros(Bn, dtype=torch.float64, device=self.dev) if do_crown else None
+            bu_cr_a = torch.zeros(Bn, dtype=torch.float64, device=self.dev) if do_crown_alpha else None
+            bl_cr_a = torch.zeros(Bn, dtype=torch.float64, device=self.dev) if do_crown_alpha else None
+            cr_lanes = (
+                ([(idx_cr, "cr", bu_cr, bl_cr)] if do_crown else [])
+                + ([(idx_cr_a, "cr_a", bu_cr_a, bl_cr_a)] if do_crown_alpha else [])
+            )
             bu_nd = {kind: torch.zeros(Bn, dtype=torch.float64, device=self.dev) for kind in active_nd}
             bl_nd = {kind: torch.zeros(Bn, dtype=torch.float64, device=self.dev) for kind in active_nd}
 
@@ -1052,24 +1388,24 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
                             self._contrib["residual:relu"] += float(t_[KD].max())
                         G[idx_bs] = A[idx_bs] * re["m_c"]
                     b_in = re["b_in"]
-                    if do_crown:
-                        cu_i, cl_i = idx_cr
-                        lam_c, alp_c, d_mu_u_r, neg_d_mu_l_r, has_u, has_l = re["cr"]
+                    for (cu_i, cl_i), cr_key, bu_c, bl_c in cr_lanes:
+                        lam_c, alp_uc, alp_lc, d_mu_u_r, neg_d_mu_lu_r, neg_d_mu_ll_r, has_u, has_lu, has_ll = re[cr_key]
                         aU, aL = A[cu_i], A[cl_i]
                         aUp, aUn = aU.clamp(min=0), aU.clamp(max=0)
                         aLp, aLn = aL.clamp(min=0), aL.clamp(max=0)
                         if has_u:
-                            bu_cr += _pos_dot(d_mu_u_r, aUp.reshape(Bn, -1))
-                            bl_cr -= _pos_dot(d_mu_u_r, (-aLn).reshape(Bn, -1))
-                        if has_l:
-                            bu_cr += _pos_dot(neg_d_mu_l_r, (-aUn).reshape(Bn, -1))
-                            bl_cr -= _pos_dot(neg_d_mu_l_r, aLp.reshape(Bn, -1))
+                            bu_c += _pos_dot(d_mu_u_r, aUp.reshape(Bn, -1))
+                            bl_c -= _pos_dot(d_mu_u_r, (-aLn).reshape(Bn, -1))
+                        if has_lu:
+                            bu_c += _pos_dot(neg_d_mu_lu_r, (-aUn).reshape(Bn, -1))
+                        if has_ll:
+                            bl_c -= _pos_dot(neg_d_mu_ll_r, aLp.reshape(Bn, -1))
                         if tau_r and b_in is not None:
                             d_both = self._dot(b_in[KV].reshape(1, -1), A[cu_i:cl_i + 1].abs().reshape(2 * Bn, -1).T)[0]
-                            bu_cr += tau_r * d_both[:Bn]
-                            bl_cr -= tau_r * d_both[Bn:]
-                        G[cu_i] = aUp * lam_c + aUn * alp_c
-                        G[cl_i] = aLp * alp_c + aLn * lam_c
+                            bu_c += tau_r * d_both[:Bn]
+                            bl_c -= tau_r * d_both[Bn:]
+                        G[cu_i] = aUp * lam_c + aUn * alp_uc
+                        G[cl_i] = aLp * alp_lc + aLn * lam_c
                     nd_ent = re["nd"]
                     for kind in active_nd:
                         ku, kl = idx_nd[kind]
@@ -1118,21 +1454,20 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
                             acc_bs += t_
                             self._contrib["residual:max_pool"] += float(t_[KD].max())
                         c_stack[idx_bs] = A[idx_bs] * stable_c
-                    if do_crown:
-                        cu_i, cl_i = idx_cr
+                    for (cu_i, cl_i), _, bu_c, bl_c in cr_lanes:
                         aU, aL = A[cu_i], A[cl_i]
                         fin_u, d_mu_u_r, has_u = mp["cr"]
                         if fin_u:
                             if has_u:
-                                bu_cr += _pos_dot(d_mu_u_r, aU.clamp(min=0).reshape(Bn, -1))
-                                bl_cr -= _pos_dot(d_mu_u_r, (-aL.clamp(max=0)).reshape(Bn, -1))
+                                bu_c += _pos_dot(d_mu_u_r, aU.clamp(min=0).reshape(Bn, -1))
+                                bl_c -= _pos_dot(d_mu_u_r, (-aL.clamp(max=0)).reshape(Bn, -1))
                             c_stack[cu_i] = aU.clamp(min=0) * stable_c + aU.clamp(max=0)
                             c_stack[cl_i] = aL.clamp(min=0) + aL.clamp(max=0) * stable_c
                         else:
                             if R is not None:
                                 d_both = self._dot(R[KV].reshape(1, -1), A[cu_i:cl_i + 1].abs().reshape(2 * Bn, -1).T)[0]
-                                bu_cr += d_both[:Bn]
-                                bl_cr -= d_both[Bn:]
+                                bu_c += d_both[:Bn]
+                                bl_c -= d_both[Bn:]
                             c_stack[cu_i] = aU * stable_c
                             c_stack[cl_i] = aL * stable_c
                     for kind in active_nd:
@@ -1155,11 +1490,10 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
                         t_ = self._dot(R.reshape(5, -1), A[idx_bs].abs().reshape(Bn, -1).T)
                         acc_bs += t_
                         self._contrib[f"residual:{n.op}"] += float(t_[KD].max())
-                    if do_crown:
-                        cu_i, cl_i = idx_cr
+                    for (cu_i, cl_i), _, bu_c, bl_c in cr_lanes:
                         d_both = self._dot(R[KV].reshape(1, -1), A[cu_i:cl_i + 1].abs().reshape(2 * Bn, -1).T)[0]
-                        bu_cr += d_both[:Bn]
-                        bl_cr -= d_both[Bn:]
+                        bu_c += d_both[:Bn]
+                        bl_c -= d_both[Bn:]
                     for kind in active_nd:
                         ku, kl = idx_nd[kind]
                         d_both = self._dot(R[kind].reshape(1, -1), A[ku:kl + 1].abs().reshape(2 * Bn, -1).T)[0]
@@ -1180,21 +1514,21 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
                     continue
                 if do_backsub:
                     acc_bs += self._dot(Bv.reshape(5, -1), A[idx_bs].abs().reshape(Bn, -1).T)
-                if do_crown and v in self.c0:
-                    cu_i, cl_i = idx_cr
+                if cr_lanes and v in self.c0:
                     lv, hv = self._exact_range_any(v)
                     cv = self.c0[v].double()
                     neg_dl = (-(lv - cv).clamp(max=0.0)).reshape(1, -1)
                     dh = (hv - cv).clamp(min=0.0).reshape(1, -1)
-                    aU, aL = A[cu_i], A[cl_i]
-                    bu_cr += (
-                        _pos_dot(dh, aU.clamp(min=0).reshape(Bn, -1))
-                        + _pos_dot(neg_dl, (-aU.clamp(max=0)).reshape(Bn, -1))
-                    )
-                    bl_cr -= (
-                        _pos_dot(neg_dl, aL.clamp(min=0).reshape(Bn, -1))
-                        + _pos_dot(dh, (-aL.clamp(max=0)).reshape(Bn, -1))
-                    )
+                    for (cu_i, cl_i), _, bu_c, bl_c in cr_lanes:
+                        aU, aL = A[cu_i], A[cl_i]
+                        bu_c += (
+                            _pos_dot(dh, aU.clamp(min=0).reshape(Bn, -1))
+                            + _pos_dot(neg_dl, (-aU.clamp(max=0)).reshape(Bn, -1))
+                        )
+                        bl_c -= (
+                            _pos_dot(neg_dl, aL.clamp(min=0).reshape(Bn, -1))
+                            + _pos_dot(dh, (-aL.clamp(max=0)).reshape(Bn, -1))
+                        )
                 for kind in active_nd:
                     ku, kl = idx_nd[kind]
                     lv, hv = self._arng_of(v, kind)
@@ -1217,14 +1551,30 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
             if do_backsub:
                 out_bs[:, s:s + Bn] = acc_bs * (1.0 + 1e-6)
             if do_crown:
-                cl_c = c0_rows[s:s + Bn] + bl_cr
-                cu_c = c0_rows[s:s + Bn] + bu_cr
-                out_cr_l[s:s + Bn] = cl_c - cl_c.abs() * 1e-6 - 1e-12
-                out_cr_u[s:s + Bn] = cu_c + cu_c.abs() * 1e-6 + 1e-12
+                cl_h = c0_rows[s:s + Bn] + bl_cr
+                cu_h = c0_rows[s:s + Bn] + bu_cr
+                cl_h = cl_h - cl_h.abs() * 1e-6 - 1e-12
+                cu_h = cu_h + cu_h.abs() * 1e-6 + 1e-12
+                if do_crown_alpha:
+                    cl_a = c0_rows[s:s + Bn] + bl_cr_a
+                    cu_a = c0_rows[s:s + Bn] + bu_cr_a
+                    cl_a = cl_a - cl_a.abs() * 1e-6 - 1e-12
+                    cu_a = cu_a + cu_a.abs() * 1e-6 + 1e-12
+                    cand_l = torch.maximum(cl_h, cl_a)
+                    cand_u = torch.minimum(cu_h, cu_a)
+                    ok = cand_l <= cand_u
+                    out_cr_l[s:s + Bn] = torch.where(ok, cand_l, cl_h)
+                    out_cr_u[s:s + Bn] = torch.where(ok, cand_u, cu_h)
+                else:
+                    out_cr_l[s:s + Bn] = cl_h
+                    out_cr_u[s:s + Bn] = cu_h
             for kind in active_nd:
                 ol, ou = out_nd[kind]
                 ol[s:s + Bn] = bl_nd[kind] - bl_nd[kind].abs() * 1e-6 - 1e-15
                 ou[s:s + Bn] = bu_nd[kind] + bu_nd[kind].abs() * 1e-6 + 1e-15
+
+        if ke2_mirrors_ke1 and KE1 in out_nd:
+            out_nd[KE2] = (out_nd[KE1][0].clone(), out_nd[KE1][1].clone())
 
         cr_res = (out_cr_l, out_cr_u) if do_crown else None
         return out_bs, cr_res, out_nd
@@ -1305,7 +1655,7 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
             cand_kinds = (KE2,) if self.exact_ref else (KE1, KE2, KD)
             kinds_to_run = tuple(k_ for k_ in cand_kinds if bool((flat[k_, rows] > 0).any()))
 
-        # 1. Alpha-CROWN for compact layers / outputs when applicable
+        # 1. Alpha/Beta-CROWN for compact layers / outputs when applicable
         if use_alpha:
             cl, cu = self.alpha_crown_bounds(vid, rows, window=window, cur_unit=cur_unit,
                                              steps=self.alpha_steps)
@@ -1314,14 +1664,24 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
             rl_f, rh_f = rl.reshape(-1).clone(), rh.reshape(-1).clone()
             rl_f[rows] = torch.maximum(rl_f[rows], cl)
             rh_f[rows] = torch.minimum(rh_f[rows], cu)
-            rl_f[rows] = torch.minimum(rl_f[rows], c0_flat)
-            rh_f[rows] = torch.maximum(rh_f[rows], c0_flat)
-            self.rng[vid] = (rl_f.reshape(rl.shape), rh_f.reshape(rh.shape))
-            v_crown = torch.maximum(rh_f[rows] - c0_flat, c0_flat - rl_f[rows])
+            if vid not in self._split_inputs:
+                rl_f[rows] = torch.minimum(rl_f[rows], c0_flat)
+                rh_f[rows] = torch.maximum(rh_f[rows], c0_flat)
+            rl_new, rh_new = self._apply_split_clamp(vid, rl_f.reshape(rl.shape), rh_f.reshape(rh.shape))
+            self.rng[vid] = (rl_new, rh_new)
+            v_crown = torch.maximum(rh_new.reshape(-1)[rows] - c0_flat, c0_flat - rl_new.reshape(-1)[rows]).clamp(min=0.0)
             flat[KV, rows] = torch.minimum(flat[KV, rows], v_crown)
 
-        # 2. Batched single-kernel pass for CROWN + interval-Jacobian backsub + NeuroDiff(KE1, KE2, KD)
+        # 2. Batched single-kernel pass for (Shared-Alpha) CROWN + interval-Jacobian backsub + NeuroDiff
         if not self.prob:
+            custom_alphas = None
+            if do_crown_batched and self.alpha_steps > 0 and self.shared_alpha_rows > 0:
+                eff_opt_rows = max(self.shared_alpha_rows, 128) if numel_layer <= 4096 else self.shared_alpha_rows
+                custom_alphas = self.optimize_shared_alphas(
+                    vid, rows, flat[KV], shp,
+                    window=window, cur_unit=cur_unit,
+                    steps=self.alpha_steps, max_opt_rows=eff_opt_rows,
+                )
             bs_res, cr_res, nd_map = self._batched_multi_backsub(
                 vid, rows,
                 do_backsub=do_bs,
@@ -1329,6 +1689,7 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
                 nd_kinds=kinds_to_run,
                 window=window,
                 cur_unit=cur_unit,
+                custom_alphas=custom_alphas,
             )
             if cr_res is not None:
                 cl, cu = cr_res
@@ -1337,10 +1698,12 @@ class BackwardBlockAnalyzer(BacksubAnalyzer):
                 rl_f, rh_f = rl.reshape(-1).clone(), rh.reshape(-1).clone()
                 rl_f[rows] = torch.maximum(rl_f[rows], cl)
                 rh_f[rows] = torch.minimum(rh_f[rows], cu)
-                rl_f[rows] = torch.minimum(rl_f[rows], c0_flat)
-                rh_f[rows] = torch.maximum(rh_f[rows], c0_flat)
-                self.rng[vid] = (rl_f.reshape(rl.shape), rh_f.reshape(rh.shape))
-                v_crown = torch.maximum(rh_f[rows] - c0_flat, c0_flat - rl_f[rows])
+                if vid not in self._split_inputs:
+                    rl_f[rows] = torch.minimum(rl_f[rows], c0_flat)
+                    rh_f[rows] = torch.maximum(rh_f[rows], c0_flat)
+                rl_new, rh_new = self._apply_split_clamp(vid, rl_f.reshape(rl.shape), rh_f.reshape(rh.shape))
+                self.rng[vid] = (rl_new, rh_new)
+                v_crown = torch.maximum(rh_new.reshape(-1)[rows] - c0_flat, c0_flat - rl_new.reshape(-1)[rows]).clamp(min=0.0)
                 flat[KV, rows] = torch.minimum(flat[KV, rows], v_crown)
             if bs_res is not None:
                 flat[:, rows] = torch.minimum(flat[:, rows], bs_res)

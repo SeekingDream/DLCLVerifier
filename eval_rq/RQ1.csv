@@ -1,0 +1,102 @@
+,,Subject Profile,,Fuzzing Coverage,,Discrepancy & Certified Bound (L_inf),,,,,,Soundness & Runtime Cert,,,
+,,Metadata,,Budget,,Observed,,Certified Bound,,,Tightness,Verification,,Graph Units,
+Setting,Subject ID,Category,Input Shape,Eval Inputs,Cert Samples,Max Obs,Worst-Cert Obs,Bound (Max Obs),Bound (Median),Bound (Max),Obs/Bound (%),Violations,Pass,Ident / Div,Status
+BB: Eager vs TVM,CV-LeNet5-32,CV,"(1, 3, 32, 32)",11191,40,3.58e-06,3.58e-06,4.61e-02,3.95e-02,4.81e-02,7.75e-03%,0,PASS,0/12,Completed
+BB: Eager vs TVM,CV-SqueezeNet1.1-224,CV,"(1, 3, 224, 224)",2444,25,1.24e-05,1.24e-05,6.06e+08,4.19e+08,6.12e+08,2.04e-12%,0,PASS,0/67,Completed
+BB: Eager vs TVM,CV-MobileNetV2-224,CV,"(1, 3, 224, 224)",2471,25,3.48e-05,3.48e-05,3.93e+37,3.21e+37,4.79e+37,8.85e-41%,0,PASS,0/154,Completed
+BB: Eager vs TVM,CV-ResNet18-64,CV,"(1, 3, 64, 64)",5739,30,5.29e-05,5.29e-05,2.88e+08,6.20e+08,6.31e+08,1.84e-11%,0,PASS,0/71,Completed
+BB: Eager vs TVM,CV-ResNet18-224,CV,"(1, 3, 224, 224)",1816,20,1.10e-05,1.10e-05,2.82e+10,2.87e+10,2.93e+10,3.89e-14%,0,PASS,0/71,Completed
+BB: Eager vs TVM,CV-ResNet50-224,CV,"(1, 3, 224, 224)",1198,15,1.91e-05,1.91e-05,6.31e+26,6.16e+26,6.34e+26,3.02e-30%,0,PASS,0/177,Completed
+BB: Eager vs TVM,CV-ViT-B/16-224,CV,"(1, 3, 224, 224)",630,10,2.22e-05,2.22e-05,3.50e+03,3.50e+03,3.50e+03,6.33e-07%,0,PASS,0/262,Completed
+BB: Eager vs TVM,NLP-TinyTrans-2L-s32,NLP,"(1, 32); (1, 32)",3098,25,3.58e-07,3.58e-07,7.53e+02,7.53e+02,7.53e+02,4.75e-08%,0,PASS,0/51,Completed
+BB: Eager vs TVM,NLP-MiniLM-L6-s32,NLP,"(1, 32); (1, 32)",2098,20,1.49e-07,1.49e-07,3.03e+29,3.03e+29,3.04e+29,4.91e-35%,0,PASS,0/149,Completed
+BB: Eager vs TVM,NLP-DistilBERT-s32,NLP,"(1, 32); (1, 32)",1098,15,9.40e-06,9.40e-06,2.27e+03,2.27e+03,2.27e+03,4.15e-07%,0,PASS,0/157,Completed
+BB: Eager vs TVM,NLP-GPT2-124M-s32,NLP,"(1, 32); (1, 32)",598,10,8.24e-04,8.24e-04,3.55e+04,3.55e+04,3.55e+04,2.32e-06%,0,PASS,0/381,Completed
+BB: Eager vs TVM,NLP-SmolLM2-135M-s32,NLP,"(1, 32); (1, 32)",398,8,1.82e-03,1.82e-03,1.05e+04,1.05e+04,1.05e+04,1.72e-05%,0,PASS,0/1483,Completed
+WB: TVM (Opt0 vs Opt3),CV-LeNet5-32,CV,"(1, 3, 32, 32)",11216,40,6.32e-06,6.32e-06,2.17e-02,2.17e-02,2.98e-02,0.03%,0,PASS,0/12,Completed
+WB: TVM (Opt0 vs Opt3),CV-SqueezeNet1.1-224,CV,"(1, 3, 224, 224)",2447,25,1.53e-05,1.53e-05,3.71e+08,2.52e+08,3.71e+08,4.12e-12%,0,PASS,2/65,Completed
+WB: TVM (Opt0 vs Opt3),CV-MobileNetV2-224,CV,"(1, 3, 224, 224)",2465,25,1.14e-05,1.14e-05,2.22e+37,1.83e+37,2.37e+37,5.16e-41%,0,PASS,3/151,Completed
+WB: TVM (Opt0 vs Opt3),CV-ResNet18-64,CV,"(1, 3, 64, 64)",5700,30,1.72e-05,1.72e-05,4.74e+07,5.42e+07,7.97e+07,3.62e-11%,0,PASS,3/68,Completed
+WB: TVM (Opt0 vs Opt3),CV-ResNet18-224,CV,"(1, 3, 224, 224)",1814,20,1.14e-05,1.14e-05,3.50e+09,2.43e+09,3.50e+09,3.27e-13%,0,PASS,3/68,Completed
+WB: TVM (Opt0 vs Opt3),CV-ResNet50-224,CV,"(1, 3, 224, 224)",1204,15,2.67e-05,2.67e-05,4.68e+25,4.68e+25,5.62e+25,5.70e-29%,0,PASS,3/174,Completed
+WB: TVM (Opt0 vs Opt3),CV-ViT-B/16-224,CV,"(1, 3, 224, 224)",632,10,5.39e-05,5.39e-05,3.50e+03,3.50e+03,3.50e+03,1.54e-06%,0,PASS,2/260,Completed
+WB: TVM (Opt0 vs Opt3),NLP-TinyTrans-2L-s32,NLP,"(1, 32); (1, 32)",3098,25,1.43e-06,1.43e-06,7.53e+02,7.53e+02,7.53e+02,1.90e-07%,0,PASS,4/47,Completed
+WB: TVM (Opt0 vs Opt3),NLP-MiniLM-L6-s32,NLP,"(1, 32); (1, 32)",2098,20,3.58e-07,3.58e-07,3.03e+29,3.03e+29,3.03e+29,1.18e-34%,0,PASS,0/149,Completed
+WB: TVM (Opt0 vs Opt3),NLP-DistilBERT-s32,NLP,"(1, 32); (1, 32)",1098,15,2.34e-05,2.34e-05,2.26e+03,2.26e+03,2.26e+03,1.03e-06%,0,PASS,20/137,Completed
+WB: TVM (Opt0 vs Opt3),NLP-GPT2-124M-s32,NLP,"(1, 32); (1, 32)",598,10,3.71e-03,3.71e-03,3.55e+04,3.55e+04,3.55e+04,1.04e-05%,0,PASS,7/374,Completed
+WB: TVM (Opt0 vs Opt3),NLP-SmolLM2-135M-s32,NLP,"(1, 32); (1, 32)",398,8,1.94e-02,1.94e-02,1.05e+04,1.05e+04,1.05e+04,1.84e-04%,0,PASS,6/1477,Completed
+WB: TVM (Opt2 vs Opt3),CV-LeNet5-32,CV,"(1, 3, 32, 32)",11216,40,6.32e-06,6.32e-06,2.17e-02,2.17e-02,2.98e-02,0.03%,0,PASS,0/12,Completed
+WB: TVM (Opt2 vs Opt3),CV-SqueezeNet1.1-224,CV,"(1, 3, 224, 224)",2447,25,1.53e-05,1.53e-05,3.71e+08,2.52e+08,3.71e+08,4.12e-12%,0,PASS,2/65,Completed
+WB: TVM (Opt2 vs Opt3),CV-MobileNetV2-224,CV,"(1, 3, 224, 224)",2465,25,1.14e-05,1.14e-05,2.84e-04,1.98e-04,2.84e-04,4.03%,0,PASS,151/3,Completed
+WB: TVM (Opt2 vs Opt3),CV-ResNet18-64,CV,"(1, 3, 64, 64)",5700,30,1.72e-05,1.72e-05,3.51e-04,1.20e-04,3.53e-04,4.88%,0,PASS,68/3,Completed
+WB: TVM (Opt2 vs Opt3),CV-ResNet18-224,CV,"(1, 3, 224, 224)",1814,20,1.14e-05,1.14e-05,1.50e-04,1.18e-04,1.52e-04,7.64%,0,PASS,68/3,Completed
+WB: TVM (Opt2 vs Opt3),CV-ResNet50-224,CV,"(1, 3, 224, 224)",1204,15,2.67e-05,2.67e-05,5.10e-04,5.06e-04,7.63e-04,5.24%,0,PASS,174/3,Completed
+WB: TVM (Opt2 vs Opt3),CV-ViT-B/16-224,CV,"(1, 3, 224, 224)",632,10,5.39e-05,5.39e-05,3.50e+03,3.50e+03,3.50e+03,1.54e-06%,0,PASS,2/260,Completed
+WB: TVM (Opt2 vs Opt3),NLP-TinyTrans-2L-s32,NLP,"(1, 32); (1, 32)",3098,25,1.43e-06,1.43e-06,7.53e+02,7.53e+02,7.53e+02,1.90e-07%,0,PASS,4/47,Completed
+WB: TVM (Opt2 vs Opt3),NLP-MiniLM-L6-s32,NLP,"(1, 32); (1, 32)",2098,20,3.58e-07,3.58e-07,3.03e+29,3.03e+29,3.03e+29,1.18e-34%,0,PASS,0/149,Completed
+WB: TVM (Opt2 vs Opt3),NLP-DistilBERT-s32,NLP,"(1, 32); (1, 32)",1098,15,2.34e-05,2.34e-05,2.26e+03,2.26e+03,2.26e+03,1.03e-06%,0,PASS,20/137,Completed
+WB: TVM (Opt2 vs Opt3),NLP-GPT2-124M-s32,NLP,"(1, 32); (1, 32)",598,10,3.14e-03,3.14e-03,3.55e+04,3.55e+04,3.55e+04,8.86e-06%,0,PASS,7/374,Completed
+WB: TVM (Opt2 vs Opt3),NLP-SmolLM2-135M-s32,NLP,"(1, 32); (1, 32)",398,8,5.27e-03,5.27e-03,1.05e+04,1.05e+04,1.05e+04,5.00e-05%,0,PASS,6/1477,Completed
+BB: Eager vs MLIR,CV-LeNet5-32,CV,"(1, 3, 32, 32)",11186,40,2.86e-06,2.86e-06,4.16e-02,3.95e-02,4.76e-02,6.88e-03%,0,PASS,0/12,Completed
+BB: Eager vs MLIR,CV-SqueezeNet1.1-224,CV,"(1, 3, 224, 224)",2458,25,1.91e-05,1.91e-05,6.13e+08,4.19e+08,6.13e+08,3.11e-12%,0,PASS,0/67,Completed
+BB: Eager vs MLIR,CV-MobileNetV2-224,CV,"(1, 3, 224, 224)",2470,25,1.88e-04,1.88e-04,5.93e+37,4.31e+37,6.73e+37,3.17e-40%,0,PASS,0/154,Completed
+BB: Eager vs MLIR,CV-ResNet18-64,CV,"(1, 3, 64, 64)",5741,30,3.65e-05,3.65e-05,1.01e+09,1.05e+09,1.64e+09,3.61e-12%,0,PASS,0/71,Completed
+BB: Eager vs MLIR,CV-ResNet18-224,CV,"(1, 3, 224, 224)",1819,20,1.81e-05,1.81e-05,5.05e+10,4.97e+10,5.28e+10,3.59e-14%,0,PASS,0/71,Completed
+BB: Eager vs MLIR,CV-ResNet50-224,CV,"(1, 3, 224, 224)",1200,15,2.16e-05,2.16e-05,1.10e+27,1.06e+27,1.10e+27,1.96e-30%,0,PASS,0/177,Completed
+BB: Eager vs MLIR,CV-ViT-B/16-224,CV,"(1, 3, 224, 224)",632,10,4.77e-05,4.77e-05,3.50e+03,3.50e+03,3.50e+03,1.36e-06%,0,PASS,0/262,Completed
+BB: Eager vs MLIR,NLP-TinyTrans-2L-s32,NLP,"(1, 32); (1, 32)",3098,25,5.07e-07,5.07e-07,7.53e+02,7.53e+02,7.53e+02,6.73e-08%,0,PASS,0/51,Completed
+BB: Eager vs MLIR,NLP-MiniLM-L6-s32,NLP,"(1, 32); (1, 32)",2098,20,2.57e-07,2.57e-07,3.04e+29,3.03e+29,3.04e+29,8.47e-35%,0,PASS,0/149,Completed
+BB: Eager vs MLIR,NLP-DistilBERT-s32,NLP,"(1, 32); (1, 32)",1098,15,1.14e-05,1.14e-05,2.27e+03,2.27e+03,2.27e+03,5.05e-07%,0,PASS,0/157,Completed
+BB: Eager vs MLIR,NLP-GPT2-124M-s32,NLP,"(1, 32); (1, 32)",598,10,3.25e-03,3.25e-03,3.55e+04,3.55e+04,3.55e+04,9.16e-06%,0,PASS,0/381,Completed
+BB: Eager vs MLIR,NLP-SmolLM2-135M-s32,NLP,"(1, 32); (1, 32)",398,8,3.21e-03,3.21e-03,1.05e+04,1.05e+04,1.05e+04,3.04e-05%,0,PASS,0/1483,Completed
+WB: TVM vs MLIR,CV-LeNet5-32,CV,"(1, 3, 32, 32)",11204,40,3.58e-06,3.58e-06,4.81e-02,3.95e-02,4.81e-02,7.44e-03%,0,PASS,0/12,Completed
+WB: TVM vs MLIR,CV-SqueezeNet1.1-224,CV,"(1, 3, 224, 224)",2443,25,1.53e-05,1.53e-05,6.16e+08,4.19e+08,6.16e+08,2.48e-12%,0,PASS,0/67,Completed
+WB: TVM vs MLIR,CV-MobileNetV2-224,CV,"(1, 3, 224, 224)",2473,25,2.23e-04,2.23e-04,4.52e+37,3.50e+37,5.35e+37,4.93e-40%,0,PASS,0/154,Completed
+WB: TVM vs MLIR,CV-ResNet18-64,CV,"(1, 3, 64, 64)",5746,30,5.82e-05,5.82e-05,2.88e+08,6.19e+08,6.31e+08,2.02e-11%,0,PASS,0/71,Completed
+WB: TVM vs MLIR,CV-ResNet18-224,CV,"(1, 3, 224, 224)",1825,20,1.86e-05,1.86e-05,2.82e+10,2.87e+10,2.93e+10,6.60e-14%,0,PASS,0/71,Completed
+WB: TVM vs MLIR,CV-ResNet50-224,CV,"(1, 3, 224, 224)",1202,15,2.19e-05,2.19e-05,6.12e+26,6.12e+26,6.34e+26,3.58e-30%,0,PASS,0/177,Completed
+WB: TVM vs MLIR,CV-ViT-B/16-224,CV,"(1, 3, 224, 224)",633,10,3.15e-05,3.15e-05,3.50e+03,3.50e+03,3.50e+03,8.98e-07%,0,PASS,0/262,Completed
+WB: TVM vs MLIR,NLP-TinyTrans-2L-s32,NLP,"(1, 32); (1, 32)",3098,25,4.47e-07,4.47e-07,7.53e+02,7.53e+02,7.53e+02,5.94e-08%,0,PASS,0/51,Completed
+WB: TVM vs MLIR,NLP-MiniLM-L6-s32,NLP,"(1, 32); (1, 32)",2098,20,2.61e-07,2.61e-07,3.03e+29,3.03e+29,3.04e+29,8.59e-35%,0,PASS,0/149,Completed
+WB: TVM vs MLIR,NLP-DistilBERT-s32,NLP,"(1, 32); (1, 32)",1098,15,1.90e-05,1.90e-05,2.27e+03,2.27e+03,2.27e+03,8.37e-07%,0,PASS,0/157,Completed
+WB: TVM vs MLIR,NLP-GPT2-124M-s32,NLP,"(1, 32); (1, 32)",598,10,1.50e-03,1.50e-03,3.55e+04,3.55e+04,3.55e+04,4.24e-06%,0,PASS,0/381,Completed
+WB: TVM vs MLIR,NLP-SmolLM2-135M-s32,NLP,"(1, 32); (1, 32)",398,8,2.73e-03,2.73e-03,1.05e+04,1.05e+04,1.05e+04,2.59e-05%,0,PASS,0/1483,Completed
+BB: Eager vs ONNX Runtime,CV-LeNet5-32,CV,"(1, 3, 32, 32)",11129,40,1.43e-06,1.43e-06,4.71e-02,3.95e-02,5.02e-02,3.04e-03%,0,PASS,0/12,Completed
+BB: Eager vs ONNX Runtime,CV-SqueezeNet1.1-224,CV,"(1, 3, 224, 224)",2409,25,5.72e-06,5.72e-06,6.11e+08,4.19e+08,6.14e+08,9.37e-13%,0,PASS,0/67,Completed
+BB: Eager vs ONNX Runtime,CV-MobileNetV2-224,CV,"(1, 3, 224, 224)",2468,25,6.96e-05,6.96e-05,5.93e+37,4.31e+37,6.73e+37,1.17e-40%,0,PASS,0/154,Completed
+BB: Eager vs ONNX Runtime,CV-ResNet18-64,CV,"(1, 3, 64, 64)",5746,30,4.20e-05,4.20e-05,5.00e+08,1.05e+09,1.65e+09,8.40e-12%,0,PASS,0/71,Completed
+BB: Eager vs ONNX Runtime,CV-ResNet18-224,CV,"(1, 3, 224, 224)",1821,20,9.54e-06,9.54e-06,5.05e+10,4.97e+10,5.91e+10,1.89e-14%,0,PASS,0/71,Completed
+BB: Eager vs ONNX Runtime,CV-ResNet50-224,CV,"(1, 3, 224, 224)",1205,15,2.25e-05,2.25e-05,1.06e+27,1.06e+27,1.10e+27,2.13e-30%,0,PASS,0/177,Completed
+BB: Eager vs ONNX Runtime,CV-ViT-B/16-224,CV,"(1, 3, 224, 224)",629,10,2.86e-05,2.86e-05,3.50e+03,3.50e+03,3.50e+03,8.16e-07%,0,PASS,0/262,Completed
+BB: Eager vs ONNX Runtime,NLP-TinyTrans-2L-s32,NLP,"(1, 32); (1, 32)",3098,25,3.58e-07,3.58e-07,7.53e+02,7.53e+02,7.53e+02,4.75e-08%,0,PASS,0/51,Completed
+BB: Eager vs ONNX Runtime,NLP-MiniLM-L6-s32,NLP,"(1, 32); (1, 32)",2098,20,1.29e-07,1.29e-07,3.04e+29,3.03e+29,3.04e+29,4.23e-35%,0,PASS,0/149,Completed
+BB: Eager vs ONNX Runtime,NLP-DistilBERT-s32,NLP,"(1, 32); (1, 32)",1098,15,1.16e-05,1.16e-05,2.27e+03,2.27e+03,2.27e+03,5.14e-07%,0,PASS,0/157,Completed
+BB: Eager vs ONNX Runtime,NLP-GPT2-124M-s32,NLP,"(1, 32); (1, 32)",598,10,8.39e-04,8.39e-04,3.55e+04,3.55e+04,3.55e+04,2.37e-06%,0,PASS,0/381,Completed
+BB: Eager vs ONNX Runtime,NLP-SmolLM2-135M-s32,NLP,"(1, 32); (1, 32)",398,8,1.45e-02,1.45e-02,1.05e+04,1.05e+04,1.05e+04,1.38e-04%,0,PASS,0/1483,Completed
+WB: ONNX Runtime (Disable vs All),CV-LeNet5-32,CV,"(1, 3, 32, 32)",10832,40,0.00e+00,0.00e+00,1.78e-43,3.84e-02,5.08e-02,0.00%,0,PASS,0/12,Completed
+WB: ONNX Runtime (Disable vs All),CV-SqueezeNet1.1-224,CV,"(1, 3, 224, 224)",2328,25,0.00e+00,0.00e+00,2.02e+08,4.18e+08,4.22e+08,0.00%,0,PASS,0/67,Completed
+WB: ONNX Runtime (Disable vs All),CV-MobileNetV2-224,CV,"(1, 3, 224, 224)",2328,25,0.00e+00,0.00e+00,6.37e+37,5.32e+37,7.27e+37,0.00%,0,PASS,0/92,Completed
+WB: ONNX Runtime (Disable vs All),CV-ResNet18-64,CV,"(1, 3, 64, 64)",5510,30,0.00e+00,0.00e+00,6.94e+08,9.98e+08,1.01e+09,0.00%,0,PASS,0/40,Completed
+WB: ONNX Runtime (Disable vs All),CV-ResNet18-224,CV,"(1, 3, 224, 224)",1727,20,0.00e+00,0.00e+00,3.06e+10,4.12e+10,4.49e+10,0.00%,0,PASS,0/40,Completed
+WB: ONNX Runtime (Disable vs All),CV-ResNet50-224,CV,"(1, 3, 224, 224)",1146,15,0.00e+00,0.00e+00,7.22e+26,7.22e+26,8.41e+26,0.00%,0,PASS,0/104,Completed
+WB: ONNX Runtime (Disable vs All),CV-ViT-B/16-224,CV,"(1, 3, 224, 224)",630,10,1.91e-05,1.91e-05,3.50e+03,3.50e+03,3.50e+03,5.44e-07%,0,PASS,0/310,Completed
+WB: ONNX Runtime (Disable vs All),NLP-TinyTrans-2L-s32,NLP,"(1, 32); (1, 32)",3098,25,0.00e+00,0.00e+00,7.53e+02,7.53e+02,7.53e+02,0.00%,0,PASS,0/51,Completed
+WB: ONNX Runtime (Disable vs All),NLP-MiniLM-L6-s32,NLP,"(1, 32); (1, 32)",2098,20,1.15e-07,1.15e-07,3.04e+29,3.03e+29,3.04e+29,3.80e-35%,0,PASS,0/149,Completed
+WB: ONNX Runtime (Disable vs All),NLP-DistilBERT-s32,NLP,"(1, 32); (1, 32)",1098,15,8.96e-06,8.96e-06,2.27e+03,2.27e+03,2.27e+03,3.95e-07%,0,PASS,0/176,Completed
+WB: ONNX Runtime (Disable vs All),NLP-GPT2-124M-s32,NLP,"(1, 32); (1, 32)",598,10,4.43e-04,4.43e-04,3.55e+04,3.55e+04,3.55e+04,1.25e-06%,0,PASS,0/381,Completed
+WB: ONNX Runtime (Disable vs All),NLP-SmolLM2-135M-s32,NLP,"(1, 32); (1, 32)",398,8,5.93e-04,5.93e-04,1.05e+04,1.05e+04,1.05e+04,5.63e-06%,0,PASS,0/1483,Completed
+WB: Triton,GEMM-128,GEMM,"(1, 128, 128); (1, 128, 128)",31624,50,2.29e-04,2.29e-04,4.17e-04,6.22e-05,4.37e-04,54.94%,0,PASS,0/1,Completed
+WB: Triton,LayerNorm-256,LayerNorm,"(1, 16, 256)",31663,50,1.10e-03,1.10e-03,7.27e-03,3.16e-04,7.35e-03,15.09%,0,PASS,0/1,Completed
+WB: Triton,RMSNorm-256,RMSNorm,"(1, 16, 256)",31540,50,1.67e-06,1.67e-06,1.30e-05,2.18e-05,2.32e-05,12.83%,0,PASS,0/5,Completed
+WB: Triton,Attn-SplitK-64,Attention,"(1, 2, 64, 64); (1, 2, 64, 64); (1, 2, 64, 64)",15945,35,8.94e-07,8.94e-07,3.85e-05,7.14e-06,4.17e-05,2.32%,0,PASS,0/5,Completed
+WB: Triton,FlashAttn-64,FlashAttention,"(1, 2, 64, 64); (1, 2, 64, 64); (1, 2, 64, 64)",15976,35,1.01e-06,1.01e-06,5.26e-05,1.20e-05,5.75e-05,1.93%,0,PASS,0/5,Completed
+WB: Triton,ReduceSum-1024,Reduction,"(1, 32, 1024)",31778,50,6.84e-03,6.84e-03,4.15e-02,1.40e-02,4.18e-02,16.48%,0,PASS,0/1,Completed
+WB: Triton,FusedLinearReLU-256,FusedOp,"(1, 32, 256)",31721,50,6.68e-06,6.68e-06,4.64e-05,2.62e-05,5.06e-05,14.38%,0,PASS,0/2,Completed
+WB: Triton,FusedLinearGELU-256,FusedOp,"(1, 32, 256)",26394,40,6.91e-06,6.91e-06,4.87e-05,2.91e-05,5.43e-05,14.21%,0,PASS,0/2,Completed
+WB: TileLang,GEMM-128,GEMM,"(1, 128, 128); (1, 128, 128)",21313,40,2.29e-04,2.29e-04,4.17e-04,6.22e-05,4.37e-04,54.94%,0,PASS,0/1,Completed
+WB: TileLang,LayerNorm-256,LayerNorm,"(1, 16, 256)",21344,40,1.10e-03,1.10e-03,7.27e-03,3.16e-04,7.35e-03,15.09%,0,PASS,0/1,Completed
+WB: TileLang,RMSNorm-256,RMSNorm,"(1, 16, 256)",21233,40,1.79e-06,1.79e-06,9.94e-06,2.17e-05,2.32e-05,17.99%,0,PASS,0/5,Completed
+WB: TileLang,FlashAttn-64,FlashAttention,"(1, 2, 64, 64); (1, 2, 64, 64); (1, 2, 64, 64)",10670,30,8.94e-07,8.94e-07,5.24e-05,1.21e-05,5.75e-05,1.71%,0,PASS,0/5,Completed
+WB: TileLang,ReduceSum-1024,Reduction,"(1, 32, 1024)",21421,40,6.84e-03,6.84e-03,4.15e-02,1.40e-02,4.18e-02,16.48%,0,PASS,0/1,Completed
+WB: TileLang,FusedLinearReLU-256,FusedOp,"(1, 32, 256)",21381,40,6.68e-06,6.68e-06,4.64e-05,2.67e-05,5.08e-05,14.38%,0,PASS,0/2,Completed
+WB: Cross-DSL (Triton vs TileLang),GEMM-128,GEMM,"(1, 128, 128); (1, 128, 128)",21313,40,2.29e-04,2.29e-04,4.17e-04,6.22e-05,4.37e-04,54.94%,0,PASS,0/1,Completed
